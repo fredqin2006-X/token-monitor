@@ -47,6 +47,7 @@ const { fetchDeepseekLimits } = require("./deepseek-limits");
 const { fetchProviderServiceStatus } = require("./provider-status");
 const { resolveKimiProfile } = require("./kimi-profile");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
+const { readAntigravityWindowsCredential } = require("./antigravity-windows-credentials");
 const {
   runCommand,
   whichBinary,
@@ -147,6 +148,7 @@ const ANTIGRAVITY_TOKEN_REFRESH_SKEW_MS = 60 * 1000;
 // call cannot spend a budget that later steps — and the cache fallback — still need.
 // Every step's effective timeout is min(ceiling, remaining budget − guard).
 const ANTIGRAVITY_REMOTE_TIMEOUT_MS = 8000;
+const ANTIGRAVITY_WINDOWS_CREDENTIAL_TIMEOUT_MS = 4000;
 const ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS = 4000;
 const ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS = 8000;
 // Reserved tail of the provider budget. Without it the chain can consume the budget
@@ -3811,6 +3813,10 @@ async function writeAntigravityLinuxSecretRaw(raw, options = {}) {
   return Boolean(result && !result.error && result.status === 0);
 }
 
+// Keep renewed access tokens in memory. Re-read Credential Manager each poll
+// so a native sign-out or account change invalidates the in-memory token.
+let antigravityWindowsCredential = null;
+
 /**
  * Select credentials from token files and the platform keyring. Prefer fresh
  * credentials, then unknown expiry, then the most recently expired candidate.
@@ -3820,6 +3826,7 @@ async function writeAntigravityLinuxSecretRaw(raw, options = {}) {
 async function loadAntigravityCredentials({
   home,
   platform = process.platform,
+  commandRunner,
   securityRunner,
   secretToolRunner,
   nowMs = Date.now(),
@@ -3836,6 +3843,18 @@ async function loadAntigravityCredentials({
     const raw = await readAntigravityLinuxSecretRaw({ secretToolRunner, timeoutMs, signal });
     const parsed = parseAntigravityCredentialPayload(raw);
     if (parsed) candidates.push({ ...parsed, source: "keyring", path: null });
+  }
+  // A custom home can supply token files, but Credential Manager belongs to
+  // the current Windows user. Don't mix that user's login into another home.
+  if (platform === "win32" && (commandRunner || !home || home === os.homedir())) {
+    const raw = await readAntigravityWindowsCredential({ commandRunner, timeoutMs, signal });
+    if (raw !== antigravityWindowsCredential?.raw) {
+      const parsed = parseAntigravityCredentialPayload(raw);
+      antigravityWindowsCredential = parsed
+        ? { raw, creds: { ...parsed, source: "windows-credential", path: null } }
+        : null;
+    }
+    if (antigravityWindowsCredential) candidates.push(antigravityWindowsCredential.creds);
   }
   return pickAntigravityCredentials(candidates, nowMs);
 }
@@ -4183,10 +4202,11 @@ async function fetchAntigravityLimits({
   const creds = await loadAntigravityCredentials({
     home,
     platform,
+    commandRunner,
     securityRunner,
     secretToolRunner,
     nowMs,
-    timeoutMs: budgetedTimeoutMs(2000),
+    timeoutMs: budgetedTimeoutMs(platform === "win32" ? ANTIGRAVITY_WINDOWS_CREDENTIAL_TIMEOUT_MS : 2000),
     signal,
   });
 

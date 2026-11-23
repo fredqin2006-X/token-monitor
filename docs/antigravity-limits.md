@@ -1,9 +1,13 @@
 # Antigravity quota credentials
 
 TokenTracker reads Antigravity quota with credentials from local token files,
-macOS Keychain, or Linux Secret Service. An expired access token can be renewed
-with its refresh token without keeping Antigravity or `agy` open. Revoked refresh
-tokens still require signing in again.
+Windows Credential Manager, macOS Keychain, or Linux Secret Service. An expired
+access token can be renewed with its refresh token without keeping Antigravity
+or `agy` open. Revoked refresh tokens still require signing in again.
+
+On Windows, TokenTracker reads the `gemini:antigravity` entry under the signed-in
+Windows user. It keeps renewed access tokens in memory while the entry stays the
+same and leaves the Windows credential entry as managed by Antigravity.
 
 On Linux, keyring discovery requires `secret-tool` on PATH and a running,
 unlocked Secret Service provider, such as GNOME Keyring. Install the command with

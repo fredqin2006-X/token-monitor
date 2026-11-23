@@ -308,6 +308,54 @@ describe("getUsageLimits antigravity cache", () => {
     }
   });
 
+  it("refreshes Windows Credential Manager quota with agy closed and reuses the renewed token", async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-limits-antigravity-windows-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const nowMs = Date.parse("2026-08-31T00:00:00Z");
+    let credential = JSON.stringify({ token: {
+      access_token: "fixture-windows-expired",
+      refresh_token: "fixture-windows-refresh",
+      expiry: "2026-08-30T00:00:00Z",
+    } });
+    let reads = 0;
+    const requests = [];
+    const options = {
+      home,
+      platform: "win32",
+      nowMs,
+      commandRunner(command, args, options) {
+        if (!args.includes("-EncodedCommand")) return { status: 0, stdout: "[]" };
+        assert.match(command, /\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
+        assert.equal(options.windowsHide, true);
+        reads += 1;
+        return { status: 0, stdout: credential };
+      },
+      fetchImpl: antigravityRemoteFetchImpl({ recordedRequests: requests }),
+    };
+
+    const first = await fetchAntigravityLimits(options);
+    assert.equal(first.cached, undefined);
+    assert.equal(first.primary_window.used_percent, 42);
+    assert.equal(requests[0].options.body.get("refresh_token"), "fixture-windows-refresh");
+
+    const second = await fetchAntigravityLimits({ ...options, nowMs: nowMs + 120_000 });
+    assert.equal(second.cached, undefined);
+    assert.equal(second.secondary_window.used_percent, 18);
+    assert.equal(reads, 2);
+    assert.equal(requests.filter(({ url }) => url.includes("oauth2.googleapis.com/token")).length, 1);
+    const quotaRequests = requests.filter(({ url }) => url.includes("retrieveUserQuotaSummary"));
+    assert.equal(quotaRequests.length, 2);
+    for (const { options } of quotaRequests) {
+      assert.equal(options.headers.Authorization, "Bearer ya29.agy-refreshed");
+    }
+
+    credential = "";
+    const signedOut = await fetchAntigravityLimits({ ...options, nowMs: nowMs + 180_000 });
+    assert.equal(signedOut.cached, true);
+    assert.equal(reads, 3);
+    assert.equal(requests.length, 5, "signed-out keyring must not make another upstream request");
+  });
+
   it("shows message when no language server, no credentials, and no cache", async () => {
     resetUsageLimitsCache();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-limits-antigravity-noprocess-"));
