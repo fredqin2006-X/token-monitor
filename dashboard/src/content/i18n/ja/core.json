@@ -230,7 +230,7 @@
   "limits.tooltip.antigravity_cached": "キャッシュされた制限値。Antigravity のログイン情報から更新するため、アプリを開く必要はありません。",
   "limits.provider.claude_vps": "Claude Code (VPS)",
   "limits.tooltip.qoder_cached": "キャッシュされた制限値。更新するには Qoder を実行してください。",
-  "limits.tooltip.claude_vps_cached": "VPS 上の Claude Code キャッシュを受動的に読み取っています。Claude へリクエストは送信されません。",
+  "limits.tooltip.claude_vps_cached": "VPS 上の Claude Code のキャッシュ制限値です。更新するには再読み込みしてください。",
   "limits.bar.sub_one_percent": "<1",
   "limits.status.not_connected": "未接続",
   "limits.status.no_data": "リアルタイムの制限データが返されませんでした",

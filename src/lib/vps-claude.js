@@ -28,22 +28,19 @@ const VPS_CLAUDE_MIRROR_STATE_FILE = "vps-claude-mirror-state.json";
 const DEFAULT_MIRROR_SUBDIR = "vps-claude-mirror";
 const DEFAULT_SYNC_INTERVAL_MS = 60_000;
 const DEFAULT_LIMITS_FRESH_TTL_MS = 60_000;
+const DEFAULT_REFRESH_MODE = "passive";
+const DEFAULT_REFRESH_COOLDOWN_MS = 2 * 60 * 1000;
+const DEFAULT_ERROR_COOLDOWN_MS = 3 * 60 * 1000;
+const RATE_LIMIT_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_REFRESH_SCRIPT_PATH = "/opt/safe-code/desktop-api/claude_usage.py";
+const DEFAULT_REFRESH_USER = "workspace";
 const DEFAULT_LIMITS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_SNAPSHOT_AGE_MS = 10 * 60 * 1000;
+const ACTIVE_PRIMARY_SYNC_SLOP_MS = 15_000;
 
-const PYTHON_SFTP_HELPER = String.raw`
-import hashlib
-import json
-import os
-import posixpath
-import re
-import stat
-import sys
-import time
+const inFlightLimitsByKey = new Map();
 
-import paramiko
-
-
+const PYTHON_SFTP_COMMON = String.raw`
 def read_json_sftp(sftp, remote_path):
     try:
         with sftp.open(remote_path, "rb") as fh:
@@ -53,17 +50,6 @@ def read_json_sftp(sftp, remote_path):
         return None
     except ValueError:
         return None
-
-
-def shorten_remote_project_dir(remote_dir_name):
-    raw = str(remote_dir_name or "")
-    hash12 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
-    slug = re.sub(r"^(?:-home-workspace-?|-root-?)", "", raw)
-    slug = re.sub(r"[a-f0-9]{32,}", "", slug, flags=re.IGNORECASE)
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug)
-    slug = re.sub(r"-+", "-", slug).strip("-")
-    slug = slug[-32:].lstrip("-")
-    return f"vps-{slug or 'project'}-{hash12}"
 
 
 def read_limits(sftp, remote_home):
@@ -102,6 +88,33 @@ def read_limits(sftp, remote_home):
         "credentialsMeta": credentials_meta,
         "snapshotJson": snapshot_json,
     }
+`.trim();
+
+const PYTHON_SFTP_HELPER = String.raw`
+import hashlib
+import json
+import os
+import posixpath
+import re
+import stat
+import sys
+import time
+
+import paramiko
+
+
+${PYTHON_SFTP_COMMON}
+
+
+def shorten_remote_project_dir(remote_dir_name):
+    raw = str(remote_dir_name or "")
+    hash12 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"^(?:-home-workspace-?|-root-?)", "", raw)
+    slug = re.sub(r"[a-f0-9]{32,}", "", slug, flags=re.IGNORECASE)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug)
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    slug = slug[-32:].lstrip("-")
+    return f"vps-{slug or 'project'}-{hash12}"
 
 
 SKIP_PROJECT_SUBDIRS = {"memory", "tool-results", "attachments", ".git", "node_modules"}
@@ -270,6 +283,147 @@ if __name__ == "__main__":
         sys.exit(1)
 `.trim();
 
+const PYTHON_SAFE_CODE_REFRESH_HELPER = String.raw`
+import json
+import os
+import posixpath
+import re
+import shlex
+import socket
+import sys
+import time
+
+import paramiko
+
+
+${PYTHON_SFTP_COMMON}
+
+
+def parse_last_json_object(stdout_text):
+    for line in reversed((stdout_text or "").splitlines()):
+        stripped = line.strip()
+        if not stripped or not stripped.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def main():
+    payload = json.load(sys.stdin)
+    known_hosts_path = payload.get("knownHostsPath")
+    if not known_hosts_path or not os.path.isfile(known_hosts_path):
+        raise RuntimeError(f"SSH known_hosts file not found: {known_hosts_path}")
+
+    remote_home = str(payload.get("remoteHome") or "/home/workspace").rstrip("/") or "/"
+    refresh_user = str(payload.get("refreshUser") or "workspace").strip()
+    script_path = str(payload.get("refreshScriptPath") or "/opt/safe-code/desktop-api/claude_usage.py").strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", refresh_user):
+        raise RuntimeError("Invalid refreshUser")
+    if not script_path or ".." in script_path or not re.fullmatch(r"/[A-Za-z0-9._/-]+", script_path):
+        raise RuntimeError("Invalid refreshScriptPath")
+
+    connect_timeout = max(2.0, float(payload.get("connectTimeoutSec") or 10.0))
+    refresh_timeout = max(5.0, float(payload.get("refreshTimeoutSec") or 16.0))
+
+    client = paramiko.SSHClient()
+    client.load_host_keys(known_hosts_path)
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+    try:
+        client.connect(
+            hostname=payload["host"],
+            port=int(payload.get("port") or 22),
+            username=payload["username"],
+            password=payload["password"],
+            look_for_keys=False,
+            allow_agent=False,
+            compress=True,
+            timeout=connect_timeout,
+            banner_timeout=connect_timeout,
+            auth_timeout=connect_timeout,
+        )
+
+        cmd = (
+            f"runuser -u {shlex.quote(refresh_user)} -- "
+            f"env HOME={shlex.quote(remote_home)} "
+            f"/usr/bin/python3 -B {shlex.quote(script_path)}"
+        )
+
+        active_refresh = None
+        exit_code = None
+        active_error = None
+        try:
+            stdin, stdout, stderr = client.exec_command(cmd, timeout=refresh_timeout)
+            try:
+                stdin.close()
+            except Exception:
+                pass
+            chan = stdout.channel
+            deadline = time.monotonic() + refresh_timeout
+            out_chunks = []
+            err_chunks = []
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for Safe Code usage script")
+                if chan.recv_ready():
+                    out_chunks.append(chan.recv(65536))
+                    continue
+                if chan.recv_stderr_ready():
+                    err_chunks.append(chan.recv_stderr(65536))
+                    continue
+                if chan.exit_status_ready():
+                    while chan.recv_ready():
+                        out_chunks.append(chan.recv(65536))
+                    while chan.recv_stderr_ready():
+                        err_chunks.append(chan.recv_stderr(65536))
+                    break
+                time.sleep(min(0.05, remaining))
+            exit_code = chan.recv_exit_status()
+            out_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+            err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+            active_refresh = parse_last_json_object(out_text)
+            if active_refresh is None:
+                active_error = err_text or f"Safe Code usage script returned non-JSON output (exit {exit_code})"
+        except (TimeoutError, socket.timeout) as exc:
+            active_error = str(exc) or "Timed out waiting for Safe Code usage script"
+        except Exception as exc:
+            active_error = str(exc)
+
+        sftp = client.open_sftp()
+        try:
+            passive = read_limits(sftp, remote_home)
+        finally:
+            sftp.close()
+
+        result = {
+            "ok": True,
+            "activeRefresh": active_refresh,
+            "activeRefreshExitCode": exit_code,
+            "activeRefreshError": active_error,
+            "claudeJson": passive.get("claudeJson"),
+            "credentialsMeta": passive.get("credentialsMeta"),
+            "snapshotJson": passive.get("snapshotJson"),
+        }
+    finally:
+        client.close()
+
+    sys.stdout.write(json.dumps(result))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(str(exc))
+        sys.exit(1)
+`.trim();
+
 function clampPercent(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return null;
@@ -385,6 +539,20 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
     ? parsed.pythonPath.trim()
     : envPython || "python";
 
+  const refreshMode = parsed.refreshMode === "safe-code-usage" ? "safe-code-usage" : DEFAULT_REFRESH_MODE;
+  const parsedRefreshCooldown = Number(parsed.refreshCooldownMs);
+  const refreshCooldownMs = Number.isFinite(parsedRefreshCooldown) && parsedRefreshCooldown > 0
+    ? Math.floor(parsedRefreshCooldown)
+    : DEFAULT_REFRESH_COOLDOWN_MS;
+  const rawScript = typeof parsed.refreshScriptPath === "string" ? parsed.refreshScriptPath.trim() : "";
+  const refreshScriptPath = rawScript && !rawScript.includes("..") && /^\/[A-Za-z0-9._/-]+$/.test(rawScript)
+    ? rawScript
+    : DEFAULT_REFRESH_SCRIPT_PATH;
+  const rawUser = typeof parsed.refreshUser === "string" ? parsed.refreshUser.trim() : "";
+  const refreshUser = rawUser && /^[a-z_][a-z0-9_-]*$/.test(rawUser)
+    ? rawUser
+    : DEFAULT_REFRESH_USER;
+
   return {
     enabled: true,
     host,
@@ -397,6 +565,10 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
     syncIntervalMs,
     knownHostsPath,
     pythonPath,
+    refreshMode,
+    refreshCooldownMs,
+    refreshScriptPath,
+    refreshUser,
     label: typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : null,
   };
 }
@@ -573,51 +745,84 @@ function carryForwardReset(primaryWindow, sampledAtMs) {
   return resetMs !== null && resetMs > sampledAtMs ? resetAt : null;
 }
 
-function normalizeVpsClaudeSnapshot({ claudeJson, snapshotJson, credentialsMeta, nowMs = Date.now() } = {}) {
-  const planType = inferVpsPlanType(credentialsMeta);
+function anyClaudeWindowResetElapsedSince(limits, sinceMs, nowMs) {
+  if (!limits || typeof limits !== "object") return false;
+  const windows = [
+    limits.five_hour,
+    limits.seven_day,
+    limits.seven_day_opus,
+    ...(Array.isArray(limits.weekly_scoped) ? limits.weekly_scoped : []),
+  ];
+  return windows.some((window) => {
+    const resetMs = parseTimeMs(window?.resets_at);
+    return resetMs !== null && resetMs > sinceMs && resetMs <= nowMs;
+  });
+}
 
-  let primary = null;
+function parsePrimaryClaudeCandidate(claudeJson) {
   const cached = claudeJson?.cachedUsageUtilization;
   const primaryAtMs = Number(cached?.fetchedAtMs);
-  if (cached?.utilization && typeof cached.utilization === "object" && Number.isFinite(primaryAtMs) && primaryAtMs > 0) {
-    const cachedAccount = typeof cached.accountUuid === "string" ? cached.accountUuid.trim() : null;
-    const oauthAccount = typeof claudeJson?.oauthAccountUuid === "string" ? claudeJson.oauthAccountUuid.trim() : null;
-    const mismatch = Boolean(cachedAccount && oauthAccount && cachedAccount !== oauthAccount);
-    if (!mismatch) {
-      const mapped = mapClaudeUsageBody(cached.utilization);
-      if (hasAnyClaudeWindow(mapped)) {
-        primary = { sampledAtMs: primaryAtMs, mapped };
-      }
-    }
+  if (!cached?.utilization || typeof cached.utilization !== "object" || !Number.isFinite(primaryAtMs) || primaryAtMs <= 0) {
+    return null;
   }
+  const cachedAccount = typeof cached.accountUuid === "string" ? cached.accountUuid.trim() : null;
+  const oauthAccount = typeof claudeJson?.oauthAccountUuid === "string" ? claudeJson.oauthAccountUuid.trim() : null;
+  if (cachedAccount && oauthAccount && cachedAccount !== oauthAccount) {
+    return null;
+  }
+  const mapped = mapClaudeUsageBody(cached.utilization);
+  return hasAnyClaudeWindow(mapped) ? { sampledAtMs: primaryAtMs, mapped } : null;
+}
 
-  let secondary = null;
-  const snapshotAtSec = Number(snapshotJson?.sampled_at);
-  const secondaryAtMs = Number.isFinite(snapshotAtSec) && snapshotAtSec > 0 ? snapshotAtSec * 1000 : NaN;
+function parseWindowSnapshotCandidate(sample, primary, nowMs) {
+  const atSec = Number(sample?.sampled_at);
+  const atMs = Number.isFinite(atSec) && atSec > 0 ? atSec * 1000 : NaN;
   if (
-    snapshotJson?.state === "available"
-    && snapshotJson?.windows
-    && typeof snapshotJson.windows === "object"
-    && Number.isFinite(secondaryAtMs)
+    sample?.state !== "available"
+    || !sample?.windows
+    || typeof sample.windows !== "object"
+    || !Number.isFinite(atMs)
   ) {
-    const fivePct = clampPercent(snapshotJson.windows?.five_hour?.used);
-    const sevenPct = clampPercent(snapshotJson.windows?.seven_day?.used);
-    const mapped = {
-      five_hour: fivePct !== null
-        ? { utilization: fivePct, resets_at: carryForwardReset(primary?.mapped?.five_hour, secondaryAtMs) }
-        : null,
-      seven_day: sevenPct !== null
-        ? { utilization: sevenPct, resets_at: carryForwardReset(primary?.mapped?.seven_day, secondaryAtMs) }
-        : null,
-      seven_day_opus: null,
-      weekly_scoped: null,
-      extra_usage: null,
+    return null;
+  }
+  const referenceMs = Math.max(atMs, Number.isFinite(nowMs) ? nowMs : atMs);
+  const fivePct = clampPercent(sample.windows?.five_hour?.used);
+  const sevenPct = clampPercent(sample.windows?.seven_day?.used);
+  const mapped = {
+    five_hour: fivePct !== null
+      ? { utilization: fivePct, resets_at: carryForwardReset(primary?.mapped?.five_hour, referenceMs) }
+      : null,
+    seven_day: sevenPct !== null
+      ? { utilization: sevenPct, resets_at: carryForwardReset(primary?.mapped?.seven_day, referenceMs) }
+      : null,
+    seven_day_opus: null,
+    weekly_scoped: null,
+    extra_usage: null,
+  };
+  return hasAnyClaudeWindow(mapped) ? { sampledAtMs: atMs, mapped } : null;
+}
+
+function normalizeVpsClaudeSnapshot({ claudeJson, snapshotJson, credentialsMeta, activeRefresh = null, nowMs = Date.now() } = {}) {
+  const planType = inferVpsPlanType(credentialsMeta);
+  const primary = parsePrimaryClaudeCandidate(claudeJson);
+
+  const active = parseWindowSnapshotCandidate(activeRefresh, primary, nowMs);
+  if (active) {
+    const useSyncedPrimary = Boolean(primary && primary.sampledAtMs >= active.sampledAtMs - ACTIVE_PRIMARY_SYNC_SLOP_MS);
+    const chosen = useSyncedPrimary ? primary : active;
+    return {
+      configured: true,
+      error: null,
+      plan_type: planType,
+      ...chosen.mapped,
+      cached: false,
+      cached_at: new Date(chosen.sampledAtMs).toISOString(),
+      stale: false,
+      source: "vps-usage-cli",
     };
-    if (hasAnyClaudeWindow(mapped)) {
-      secondary = { sampledAtMs: secondaryAtMs, mapped };
-    }
   }
 
+  const secondary = parseWindowSnapshotCandidate(snapshotJson, primary, Number.NaN);
   const chosen = primary && secondary
     ? (primary.sampledAtMs >= secondary.sampledAtMs ? primary : secondary)
     : (primary || secondary);
@@ -639,25 +844,30 @@ function normalizeVpsClaudeSnapshot({ claudeJson, snapshotJson, credentialsMeta,
   };
 }
 
-function readLocalVpsLimitsCache({ trackerDir, home, host, nowMs } = {}) {
+function readLocalVpsLimitsCache({ trackerDir, home, host, refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS, nowMs } = {}) {
   const cachePath = path.join(resolveVpsTrackerDir({ trackerDir, home }), VPS_CLAUDE_LIMITS_CACHE_FILE);
   const raw = readCacheJson(cachePath);
-  if (!raw || typeof raw !== "object") return { fresh: null, fallback: null, cachePath };
-  if (host && raw.host && raw.host !== host) return { fresh: null, fallback: null, cachePath };
+  if (!raw || typeof raw !== "object") {
+    return { fresh: null, fallback: null, activeCache: null, raw: null, errorCooldownUntilMs: 0, refreshedAtMs: 0, cachePath };
+  }
+  if (host && raw.host && raw.host !== host) {
+    return { fresh: null, fallback: null, activeCache: null, raw: null, errorCooldownUntilMs: 0, refreshedAtMs: 0, cachePath };
+  }
   const fetchedAtMs = Number(raw.fetched_at_ms);
+  const refreshedAtMs = Number.isFinite(Number(raw.refreshed_at_ms)) ? Number(raw.refreshed_at_ms) : 0;
+  const errorCooldownUntilMs = Number.isFinite(Number(raw.error_cooldown_until_ms)) ? Number(raw.error_cooldown_until_ms) : 0;
   const snapshot = raw.snapshot;
   if (!snapshot || typeof snapshot !== "object" || !hasAnyClaudeWindow(snapshot)) {
-    return { fresh: null, fallback: null, cachePath };
+    return { fresh: null, fallback: null, activeCache: null, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
   }
   const cachedAtMs = parseTimeMs(snapshot.cached_at) ?? fetchedAtMs;
   if (!Number.isFinite(cachedAtMs) || nowMs - cachedAtMs > DEFAULT_LIMITS_CACHE_MAX_AGE_MS) {
-    return { fresh: null, fallback: null, cachePath };
+    return { fresh: null, fallback: null, activeCache: null, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
   }
 
-  const recomputedStale = Boolean(
-    (nowMs - cachedAtMs > STALE_SNAPSHOT_AGE_MS)
-    || anyClaudeWindowResetElapsed(snapshot, nowMs),
-  );
+  const windowElapsed = anyClaudeWindowResetElapsed(snapshot, nowMs);
+  const ageExceeded = nowMs - cachedAtMs > STALE_SNAPSHOT_AGE_MS;
+  const recomputedStale = Boolean(ageExceeded || windowElapsed);
   const fresh = Number.isFinite(fetchedAtMs) && nowMs >= fetchedAtMs && nowMs - fetchedAtMs < DEFAULT_LIMITS_FRESH_TTL_MS
     ? { ...snapshot, cached: true, stale: recomputedStale }
     : null;
@@ -667,34 +877,131 @@ function readLocalVpsLimitsCache({ trackerDir, home, host, nowMs } = {}) {
     stale: true,
     source: "disk-cache",
   };
-  return { fresh, fallback, cachePath };
+
+  let activeCache = null;
+  const inCooldown = refreshedAtMs > 0 && nowMs >= refreshedAtMs && (nowMs - refreshedAtMs) < refreshCooldownMs;
+  const inErrorCooldown = errorCooldownUntilMs > nowMs;
+  const resetElapsedSinceRefresh = anyClaudeWindowResetElapsedSince(snapshot, refreshedAtMs, nowMs);
+  if (inErrorCooldown || (inCooldown && !resetElapsedSinceRefresh)) {
+    const keepLive = snapshot.source === "vps-usage-cli" && !recomputedStale && !inErrorCooldown;
+    activeCache = {
+      ...snapshot,
+      cached: !keepLive,
+      stale: !keepLive,
+    };
+  }
+
+  return { fresh, fallback, activeCache, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
 }
 
-async function fetchVpsClaudeLimits({
+function errorCooldownMsForReason(reason) {
+  return /429|rate.?limit/i.test(String(reason || ""))
+    ? RATE_LIMIT_ERROR_COOLDOWN_MS
+    : DEFAULT_ERROR_COOLDOWN_MS;
+}
+
+async function fetchVpsClaudeLimitsUncached({
+  config,
   home,
   trackerDir,
-  env,
   commandRunner,
-  nowMs = Date.now(),
-  providerTimeoutMs = 15_000,
-  forceRefresh = false,
+  nowMs,
+  providerTimeoutMs,
+  forceRefresh,
   signal,
-} = {}) {
-  const config = readVpsClaudeConfig({ home, trackerDir, env });
-  if (!config) return { configured: false };
-
-  const { fresh, fallback, cachePath } = readLocalVpsLimitsCache({
-    trackerDir,
-    home,
-    host: config.host,
-    nowMs,
-  });
-  if (!forceRefresh && fresh) return fresh;
-
+  cacheState,
+}) {
+  const { cachePath, fallback, refreshedAtMs } = cacheState;
   const helperTimeoutMs = Number.isFinite(providerTimeoutMs) && providerTimeoutMs > 0
     ? Math.max(1500, providerTimeoutMs - 1500)
-    : 13_500;
-  const connectTimeoutSec = Math.min(8, Math.max(2, (helperTimeoutMs / 1000) * 0.6));
+    : 20_500;
+  const connectTimeoutSec = Math.min(8, Math.max(2, (helperTimeoutMs / 1000) * 0.4));
+
+  if (config.refreshMode === "safe-code-usage") {
+    const refreshTimeoutSec = Math.max(6, Math.min(18, (helperTimeoutMs / 1000) - 2.5));
+    try {
+      const helperRes = await runPythonHelper({
+        script: PYTHON_SAFE_CODE_REFRESH_HELPER,
+        payload: {
+          host: config.host,
+          port: config.port,
+          username: config.username,
+          password: config.password,
+          remoteHome: config.remoteHome,
+          knownHostsPath: config.knownHostsPath,
+          refreshUser: config.refreshUser,
+          refreshScriptPath: config.refreshScriptPath,
+          connectTimeoutSec,
+          refreshTimeoutSec,
+        },
+        pythonPath: config.pythonPath,
+        timeoutMs: helperTimeoutMs,
+        signal,
+        commandRunner,
+      });
+
+      const activeNormalized = helperRes?.activeRefresh?.state === "available"
+        ? normalizeVpsClaudeSnapshot({
+            claudeJson: helperRes?.claudeJson,
+            snapshotJson: helperRes?.snapshotJson,
+            credentialsMeta: helperRes?.credentialsMeta,
+            activeRefresh: helperRes.activeRefresh,
+            nowMs,
+          })
+        : null;
+
+      if (activeNormalized) {
+        writeCacheJsonAtomic(cachePath, {
+          host: config.host,
+          fetched_at_ms: nowMs,
+          refreshed_at_ms: nowMs,
+          error_cooldown_until_ms: 0,
+          snapshot: activeNormalized,
+        });
+        return activeNormalized;
+      }
+
+      const reason = helperRes?.activeRefresh?.reason
+        || helperRes?.activeRefreshError
+        || "Safe Code usage refresh unavailable.";
+      const cooldownUntil = nowMs + errorCooldownMsForReason(reason);
+      const passiveFallback = normalizeVpsClaudeSnapshot({
+        claudeJson: helperRes?.claudeJson,
+        snapshotJson: helperRes?.snapshotJson,
+        credentialsMeta: helperRes?.credentialsMeta,
+        activeRefresh: null,
+        nowMs,
+      });
+      const cachedRow = passiveFallback
+        ? { ...passiveFallback, cached: true, stale: true }
+        : fallback;
+
+      writeCacheJsonAtomic(cachePath, {
+        host: config.host,
+        fetched_at_ms: nowMs,
+        refreshed_at_ms: refreshedAtMs,
+        error_cooldown_until_ms: cooldownUntil,
+        snapshot: cachedRow || cacheState.raw?.snapshot || null,
+      });
+
+      if (cachedRow) return cachedRow;
+      return {
+        configured: true,
+        error: sanitizeSecretText(reason, config.password),
+      };
+    } catch (err) {
+      const safeMsg = sanitizeSecretText(err?.message || "Failed to refresh VPS Claude Code quota.", config.password);
+      writeCacheJsonAtomic(cachePath, {
+        host: config.host,
+        fetched_at_ms: nowMs,
+        refreshed_at_ms: refreshedAtMs,
+        error_cooldown_until_ms: nowMs + errorCooldownMsForReason(safeMsg),
+        snapshot: cacheState.raw?.snapshot || null,
+      });
+      if (fallback) return fallback;
+      return { configured: true, error: safeMsg };
+    }
+  }
 
   try {
     const helperRes = await runPythonHelper({
@@ -730,6 +1037,8 @@ async function fetchVpsClaudeLimits({
     writeCacheJsonAtomic(cachePath, {
       host: config.host,
       fetched_at_ms: nowMs,
+      refreshed_at_ms: refreshedAtMs,
+      error_cooldown_until_ms: 0,
       snapshot: normalized,
     });
     return normalized;
@@ -740,6 +1049,59 @@ async function fetchVpsClaudeLimits({
       error: sanitizeSecretText(err?.message || "Failed to read VPS Claude Code quota.", config.password),
     };
   }
+}
+
+async function fetchVpsClaudeLimits({
+  home,
+  trackerDir,
+  env,
+  commandRunner,
+  nowMs = Date.now(),
+  providerTimeoutMs = 22_000,
+  forceRefresh = false,
+  signal,
+} = {}) {
+  const config = readVpsClaudeConfig({ home, trackerDir, env });
+  if (!config) return { configured: false };
+
+  const cacheState = readLocalVpsLimitsCache({
+    trackerDir,
+    home,
+    host: config.host,
+    refreshCooldownMs: config.refreshCooldownMs,
+    nowMs,
+  });
+
+  if (!forceRefresh) {
+    if (config.refreshMode === "safe-code-usage" && cacheState.activeCache) {
+      return cacheState.activeCache;
+    }
+    if (config.refreshMode === "passive" && cacheState.fresh) {
+      return cacheState.fresh;
+    }
+  }
+
+  const key = `${cacheState.cachePath}:${config.host}:${config.refreshMode}`;
+  const existing = inFlightLimitsByKey.get(key);
+  if (existing) return existing;
+
+  const promise = fetchVpsClaudeLimitsUncached({
+    config,
+    home,
+    trackerDir,
+    commandRunner,
+    nowMs,
+    providerTimeoutMs,
+    forceRefresh,
+    signal,
+    cacheState,
+  }).finally(() => {
+    if (inFlightLimitsByKey.get(key) === promise) {
+      inFlightLimitsByKey.delete(key);
+    }
+  });
+  inFlightLimitsByKey.set(key, promise);
+  return promise;
 }
 
 function resolveVpsClaudeMirrorDir({ home, trackerDir, env } = {}) {
@@ -866,8 +1228,14 @@ module.exports = {
   DEFAULT_MIRROR_SUBDIR,
   DEFAULT_SYNC_INTERVAL_MS,
   DEFAULT_LIMITS_FRESH_TTL_MS,
+  DEFAULT_REFRESH_MODE,
+  DEFAULT_REFRESH_COOLDOWN_MS,
+  DEFAULT_ERROR_COOLDOWN_MS,
+  DEFAULT_REFRESH_SCRIPT_PATH,
+  DEFAULT_REFRESH_USER,
   DEFAULT_LIMITS_CACHE_MAX_AGE_MS,
   PYTHON_SFTP_HELPER,
+  PYTHON_SAFE_CODE_REFRESH_HELPER,
   extractClaudeScopedWeekly,
   mapClaudeUsageBody,
   resolveVpsTrackerDir,

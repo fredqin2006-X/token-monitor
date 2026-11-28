@@ -264,7 +264,7 @@
   "limits.tooltip.antigravity_live": "实时额度，来自你的 Antigravity Google 账号。",
   "limits.tooltip.antigravity_cached": "缓存的额度。会用本机 Antigravity 登录凭据刷新，无需打开应用。",
   "limits.tooltip.qoder_cached": "缓存的额度。启动 Qoder 以刷新。",
-  "limits.tooltip.claude_vps_cached": "被动读取 VPS 上 Claude Code 的本地缓存，不向 Claude 发送任何请求。",
+  "limits.tooltip.claude_vps_cached": "VPS 上 Claude Code 的缓存额度。点击刷新以更新。",
   "limits.provenance.fresh": "实时",
   "limits.provenance.stale": "过期",
   "limits.provenance.tooltip": "来源：{{source}}；可信度：{{confidence}}",

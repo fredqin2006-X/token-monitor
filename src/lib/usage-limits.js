@@ -4862,20 +4862,26 @@ async function fetchUsageLimitsUncached({
           (reason) => ({ status: "rejected", reason }),
         )
       : Promise.resolve(null),
-    hiddenSet.has("claudeVps") ? hiddenSentinel : withAbortableProviderTimeout(
-      (signal) => fetchVpsClaudeLimits({
-        home,
-        trackerDir,
-        env,
-        commandRunner,
-        nowMs,
-        providerTimeoutMs,
-        forceRefresh,
-        signal,
-      }),
-      "Claude Code (VPS)",
-      providerTimeoutMs,
-    ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    (() => {
+      if (hiddenSet.has("claudeVps")) return hiddenSentinel;
+      const vpsTimeoutMs = providerTimeoutMs === DEFAULT_PROVIDER_TIMEOUT_MS
+        ? Math.max(providerTimeoutMs, 22_000)
+        : providerTimeoutMs;
+      return withAbortableProviderTimeout(
+        (signal) => fetchVpsClaudeLimits({
+          home,
+          trackerDir,
+          env,
+          commandRunner,
+          nowMs,
+          providerTimeoutMs: vpsTimeoutMs,
+          forceRefresh,
+          signal,
+        }),
+        "Claude Code (VPS)",
+        vpsTimeoutMs,
+      ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" }));
+    })(),
     codexToken
       ? fetchCodexUsageLimits(codexToken, {
           fetchImpl: providerFetch,

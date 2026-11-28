@@ -8,6 +8,7 @@ const path = require("node:path");
 const { describe, it } = require("node:test");
 
 const {
+  PYTHON_SAFE_CODE_REFRESH_HELPER,
   PYTHON_SFTP_HELPER,
   VPS_CLAUDE_CONFIG_FILE,
   fetchVpsClaudeLimits,
@@ -508,6 +509,189 @@ describe("vps-claude passive quota & transcript mirror", () => {
       assert.equal(visibleOnlyVps.claudeVps.five_hour.utilization, 15);
       assert.equal(visibleOnlyVps.claudeVps.provenance.source, "vps-cache");
       assert.equal(visibleOnlyVps.claudeVps.provenance.confidence, "observed");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports safe-code-usage active refresh, cooldown, reset trigger, forceRefresh, and fallback", async () => {
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp, {
+        refreshMode: "safe-code-usage",
+        refreshCooldownMs: 120_000,
+        refreshScriptPath: "/opt/safe-code/desktop-api/claude_usage.py",
+        refreshUser: "workspace",
+      });
+
+      let calls = 0;
+      let nowMs = Date.parse("2026-11-28T14:00:00.000Z");
+      const futureFiveReset = new Date(nowMs + 2 * 3600_000).toISOString();
+      const expiredFiveReset = new Date(nowMs - 300_000).toISOString();
+      const futureSevenReset = new Date(nowMs + 3 * 86400_000).toISOString();
+
+      let activeFivePct = 21;
+      let primaryResetsAt = futureFiveReset;
+      let primaryFetchedAt = nowMs - 3_600_000;
+      let activeState = "available";
+      let shouldThrow = false;
+
+      const runner = (_cmd, args, opts) => {
+        calls += 1;
+        const payload = JSON.parse(opts.input);
+        assert.ok(PYTHON_SAFE_CODE_REFRESH_HELPER.includes("RejectPolicy"));
+        assert.ok(PYTHON_SAFE_CODE_REFRESH_HELPER.includes("runuser -u"));
+        assert.ok(PYTHON_SAFE_CODE_REFRESH_HELPER.includes("shlex.quote"));
+        assert.ok(!args.join(" ").includes("super-secret-vps-password"));
+        assert.equal(payload.refreshUser, "workspace");
+        assert.equal(payload.refreshScriptPath, "/opt/safe-code/desktop-api/claude_usage.py");
+
+        if (shouldThrow) {
+          return { status: 1, stdout: "", stderr: "SSH failed super-secret-vps-password" };
+        }
+
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            activeRefresh: activeState === "available"
+              ? {
+                  state: "available",
+                  sampled_at: Math.floor(nowMs / 1000),
+                  windows: {
+                    five_hour: { used: activeFivePct },
+                    seven_day: { used: 25 },
+                  },
+                }
+              : {
+                  state: "unavailable",
+                  windows: {},
+                  reason: "429 rate limited",
+                },
+            claudeJson: {
+              oauthAccountUuid: "acct-vps",
+              cachedUsageUtilization: {
+                fetchedAtMs: primaryFetchedAt,
+                accountUuid: "acct-vps",
+                utilization: {
+                  five_hour: { utilization: 17, resets_at: primaryResetsAt },
+                  seven_day: { utilization: 24, resets_at: futureSevenReset },
+                },
+              },
+            },
+            credentialsMeta: { subscriptionType: "pro" },
+            snapshotJson: null,
+          }),
+        };
+      };
+
+      // 1. Initial call triggers active refresh, preserves still-future resets_at, marks live.
+      const live1 = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner: runner, nowMs });
+      assert.equal(calls, 1);
+      assert.equal(live1.error, null);
+      assert.equal(live1.cached, false);
+      assert.equal(live1.stale, false);
+      assert.equal(live1.source, "vps-usage-cli");
+      assert.equal(live1.five_hour.utilization, 21);
+      assert.equal(live1.five_hour.resets_at, futureFiveReset);
+      assert.equal(live1.seven_day.utilization, 25);
+
+      // 2. Within 2-minute cooldown, !forceRefresh serves live cached snapshot without SSH.
+      const insideCooldown = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs: nowMs + 60_000,
+      });
+      assert.equal(calls, 1);
+      assert.equal(insideCooldown.cached, false);
+      assert.equal(insideCooldown.five_hour.utilization, 21);
+
+      // 3. Past 2-minute cooldown, !forceRefresh auto-refreshes; expired 5h resets_at is dropped.
+      nowMs += 130_000;
+      activeFivePct = 0;
+      primaryResetsAt = expiredFiveReset;
+      const autoRefreshed = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs,
+      });
+      assert.equal(calls, 2);
+      assert.equal(autoRefreshed.cached, false);
+      assert.equal(autoRefreshed.stale, false);
+      assert.equal(autoRefreshed.five_hour.utilization, 0);
+      assert.equal(autoRefreshed.five_hour.resets_at, null);
+
+      // 4. forceRefresh bypasses cooldown immediately and prefers fresh .claude.json when synced.
+      nowMs += 10_000;
+      primaryFetchedAt = nowMs - 2_000;
+      primaryResetsAt = new Date(nowMs + 4 * 3600_000).toISOString();
+      const forcedSynced = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs,
+        forceRefresh: true,
+      });
+      assert.equal(calls, 3);
+      assert.equal(forcedSynced.five_hour.utilization, 17);
+      assert.equal(forcedSynced.five_hour.resets_at, primaryResetsAt);
+      assert.equal(forcedSynced.source, "vps-usage-cli");
+
+      // 5. Window reset crossing while inside cooldown triggers auto-refresh on !forceRefresh.
+      const rolloverMs = Date.parse(primaryResetsAt) + 5_000;
+      nowMs = rolloverMs;
+      primaryFetchedAt = rolloverMs - 100_000;
+      activeFivePct = 3;
+      writeVpsConfig(tmp, {
+        refreshMode: "safe-code-usage",
+        refreshCooldownMs: 30 * 60 * 1000,
+      });
+      const rolledOver = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs,
+      });
+      assert.equal(calls, 4);
+      assert.equal(rolledOver.five_hour.utilization, 3);
+
+      // 6. Active failure sets error backoff cooldown & falls back cleanly without losing cached bars.
+      activeState = "unavailable";
+      nowMs = rolloverMs + 31 * 60 * 1000;
+      const unavailableFallback = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs,
+      });
+      assert.equal(calls, 5);
+      assert.equal(unavailableFallback.error, null);
+      assert.equal(unavailableFallback.cached, true);
+      assert.equal(unavailableFallback.stale, true);
+
+      // Inside 429 error backoff, SSH is skipped; forceRefresh still retries and SSH error redacts secret cleanly.
+      await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs: nowMs + 60_000,
+      });
+      assert.equal(calls, 5);
+
+      shouldThrow = true;
+      const thrownFallback = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs: nowMs + 60_000,
+        forceRefresh: true,
+      });
+      assert.equal(calls, 6);
+      assert.equal(thrownFallback.error, null);
+      assert.equal(thrownFallback.cached, true);
+      assert.equal(thrownFallback.stale, true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

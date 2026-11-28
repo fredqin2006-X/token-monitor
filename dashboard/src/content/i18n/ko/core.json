@@ -230,7 +230,7 @@
   "limits.tooltip.antigravity_cached": "캐시된 제한입니다. Antigravity 로그인 정보로 새로고침하며 앱을 열 필요는 없습니다.",
   "limits.provider.claude_vps": "Claude Code (VPS)",
   "limits.tooltip.qoder_cached": "캐시된 제한입니다. 업데이트하려면 Qoder를 실행하세요。",
-  "limits.tooltip.claude_vps_cached": "VPS의 Claude Code 캐시를 수동으로 읽었습니다. Claude로 요청을 보내지 않습니다.",
+  "limits.tooltip.claude_vps_cached": "VPS의 Claude Code 캐시 한도입니다. 새로고침을 눌러 업데이트하세요.",
   "limits.bar.sub_one_percent": "<1",
   "limits.status.not_connected": "연결되지 않음",
   "limits.status.no_data": "실시간 한도 데이터가 반환되지 않았습니다",

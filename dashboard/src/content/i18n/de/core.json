@@ -459,7 +459,7 @@
   "limits.tooltip.antigravity_live": "Echtzeit-Limits von deinem Antigravity-Google-Konto.",
   "limits.provider.claude_vps": "Claude Code (VPS)",
   "limits.tooltip.qoder_cached": "Zwischengespeicherte Limits. Starte Qoder, um sie zu aktualisieren.",
-  "limits.tooltip.claude_vps_cached": "Passiv aus dem Claude-Code-Cache auf dem VPS gelesen. Es werden keine Anfragen an Claude gesendet.",
+  "limits.tooltip.claude_vps_cached": "Zwischengespeicherte VPS-Limits für Claude Code. Zum Aktualisieren auf Aktualisieren klicken.",
   "login.forgot_password": "Passwort vergessen?",
   "menubar.metric.codex_spark_5h": "Codex Spark 5h-Limit",
   "menubar.metric.codex_spark_7d": "Codex Spark 7d-Limit",
