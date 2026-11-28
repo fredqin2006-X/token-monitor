@@ -1,7 +1,11 @@
 /**
- * Distinguishes local CLI / NPX / embedded-app usage (loopback) from a public deployment hostname.
- * Used for default route (dashboard vs landing) and Home link targets.
+ * Distinguishes local CLI / NPX / embedded-app usage (loopback or allowed local tunnel host)
+ * from a public deployment hostname. Used for default route (dashboard vs landing) and Home link targets.
  */
+export function isProductionHost(hostname: string): boolean {
+  return hostname === "www.tokentracker.cc" || hostname === "tokentracker.cc";
+}
+
 /** True when the dashboard is served from loopback or an explicitly allowed local tunnel host. */
 export function isLocalDashboardHost(): boolean {
   if (typeof window === "undefined") return false;

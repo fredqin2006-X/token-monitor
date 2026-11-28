@@ -74,6 +74,7 @@ const {
   resolvePiAgentDir,
   piAgentDirCollidesWithOmp,
   resolvePrimeAgentDir,
+  resolveDeepaiCodeSessionsDir,
   resolveMinimaxCodeSessionsDir,
   resolveCommandCodeHome,
   resolveLmstudioLogFiles,
@@ -167,6 +168,7 @@ const SUPPORTED_PROVIDERS = [
   "Cline",
   "MiniMax Code",
   "Command Code",
+  "DeepAI Code",
 ];
 
 async function cmdInit(argv, options = {}) {
@@ -382,7 +384,8 @@ async function runSetup({
       ? existingConfig
       : {};
   const previousRuntime = resolveRuntimeConfig({ config: existingPlainConfig, env: {} });
-  const changedInstance = normalizeInstanceBaseUrl(previousRuntime.baseUrl) !== runtime.baseUrl ||
+  const configuredBase = runtime.sessionMigrationFrom || runtime.baseUrl;
+  const changedInstance = normalizeInstanceBaseUrl(previousRuntime.baseUrl) !== configuredBase ||
     previousRuntime.anonKey !== runtime.anonKey;
   if (changedInstance) {
     resetInstanceState(trackerDir);
@@ -400,8 +403,8 @@ async function runSetup({
     config.dashboardUrl = runtime.dashboardUrl;
   }
   if (changedInstance || opts.anonKey || runtime.sources.anonKey === "env") config.anonKey = runtime.anonKey;
-  if (runtime.baseUrl !== DEFAULT_BASE_URL) {
-    config.baseUrl = runtime.baseUrl;
+  if (configuredBase !== DEFAULT_BASE_URL) {
+    config.baseUrl = configuredBase;
     config.dashboardUrl = runtime.dashboardUrl;
   }
 
@@ -866,6 +869,15 @@ async function applyIntegrationSetup({
     const commandCodeProjectsDir = path.join(resolveCommandCodeHome(process.env), "projects");
     if (fssync.existsSync(commandCodeProjectsDir)) {
       summary.push({ label: "Command Code", status: "detected", detail: "Passive session reader (no hook needed)" });
+    }
+  }
+
+  // DeepAI Code: passive reader of ~/.deepai-code/userdata/deepai/pi/*/sessions —
+  // no hook installation needed.
+  {
+    const deepaiCodeSessionsDir = resolveDeepaiCodeSessionsDir(process.env);
+    if (deepaiCodeSessionsDir && fssync.existsSync(deepaiCodeSessionsDir)) {
+      summary.push({ label: "DeepAI Code", status: "detected", detail: "Passive session reader (no hook needed)" });
     }
   }
 
@@ -2284,7 +2296,23 @@ async function isDir(p) {
   }
 }
 
+const runtimeInstallInFlight = new Map();
+
 async function installLocalTrackerApp({ appDir }) {
+  const key = path.resolve(appDir);
+  const current = runtimeInstallInFlight.get(key);
+  if (current) return current;
+
+  const install = copyLocalTrackerApp({ appDir });
+  runtimeInstallInFlight.set(key, install);
+  try {
+    return await install;
+  } finally {
+    runtimeInstallInFlight.delete(key);
+  }
+}
+
+async function copyLocalTrackerApp({ appDir }) {
   // Test-only escape hatch: skip the ~10 MB runtime copy (src + dashboard/dist +
   // node_modules) when a test only exercises hook/config/notify wiring. Copying
   // the bundle per test case dominates the init test suite's wall time. Tests

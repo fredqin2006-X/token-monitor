@@ -18,7 +18,7 @@
 
 本仓库是从上游 [`xiufengsun/TokenTracker`](https://github.com/xiufengsun/TokenTracker) Fork 并持续合并上游更新的维护分支（`origin` 为 `fredqin2006-X/token-monitor`，`upstream` 为 `xiufengsun/TokenTracker`）。
 
-- **保留能力**：继承上游本地日志解析、47 AI coding tools 采集、模型定价与成本计算、使用限额监控、服务状态页、成就系统及桌面/Web Dashboard。
+- **保留能力**：继承上游本地日志解析、48 AI coding tools 采集、模型定价与成本计算、使用限额监控、服务状态页、成就系统及桌面/Web Dashboard。
 - **核心增强**：聚焦于**实时 Token 生成速率监控**、**CodeBuddy / Antigravity 深度会话与流式计时**、**Cloudflare Tunnel / 反向代理同源访问**以及 **Windows 本地无人值守启动**。
 - **使用方式**：本 Fork 的新增功能通过当前仓库源码构建与运行；上游的 npm 全局包、Homebrew、DMG/EXE/AppImage 发行版不包含本分支定制改动。
 
@@ -142,7 +142,7 @@ npm run ci:local
 
 | 能力维度 | 本 Fork（token-monitor） |
 |---|---|
-| **AI tools supported** | **47**（涵盖主流 AI 编程 CLI、IDE 与桌面 Agent） |
+| **AI tools supported** | **48**（涵盖主流 AI 编程 CLI、IDE 与桌面 Agent） |
 | **Rate-limit tracking** | ✅ 18 providers（本地凭据直连查询与缓存回退） |
 | **本地优先与隐私** | 仅读取 Token 计数、时间戳、模型名与计时指标，不上传 Prompt 与代码内容 |
 | **多维度分析** | 用量趋势、模型/项目成本归因、GitHub 风格热力图、会话浏览器、服务状态、可选云端同步与排行榜 |
@@ -152,7 +152,7 @@ npm run ci:local
 
 <br/>
 
-- **主要支持工具**：Claude Code、Codex CLI、AStudio、Cursor、Gemini CLI、Antigravity、Kiro、OpenCode、OpenSquilla、OpenClaw、Every Code、Hermes Agent、GitHub Copilot、Kimi Code、CodeBuddy、WorkBuddy、WorkBuddy AI、Grok Build、oh-my-pi、OmO、pi、Dots、Prime Agent、Craft Agents、Reasonix、Muse Code、Kilo CLI、Kilo Code、Roo Code、Zed Agent、Goose、Droid、Mimo Code、DuMate、ZCode、Qoder、AnythingLLM Desktop、Claude Science、DeepSeek Harness、TRAE、TRAE Work CN、LM Studio、Unsloth Studio、Devin CLI、Cline、MiniMax Code、Command Code。
+- **主要支持工具**：Claude Code、Codex CLI、AStudio、Cursor、Gemini CLI、Antigravity、Kiro、OpenCode、OpenSquilla、OpenClaw、Every Code、Hermes Agent、GitHub Copilot、Kimi Code、CodeBuddy、WorkBuddy、WorkBuddy AI、Grok Build、oh-my-pi、OmO、pi、Dots、Prime Agent、Craft Agents、Reasonix、Muse Code、Kilo CLI、Kilo Code、Roo Code、Zed Agent、Goose、Droid、Mimo Code、DuMate、ZCode、Qoder、AnythingLLM Desktop、Claude Science、DeepSeek Harness、TRAE、TRAE Work CN、LM Studio、Unsloth Studio、Devin CLI、Cline、MiniMax Code、Command Code、DeepAI Code。
 - **常用环境变量**：
   - `TOKENTRACKER_ALLOWED_ORIGINS`：本 Fork 新增，允许同源访问本地 Dashboard 的远程 Origin（逗号分隔）
   - `TOKENTRACKER_NO_TELEMETRY=1` / `DO_NOT_TRACK=1`：关闭匿名遥测

@@ -30,7 +30,7 @@ test("public discovery surfaces describe every supported tool", () => {
   assert.match(readme, /Rate-limit tracking.*✅ 18 providers/);
   assert.doesNotMatch(readme, /\bAcode\b/);
   for (const tool of ["Droid", "AnythingLLM Desktop", "Qoder", "DeepSeek Harness", "Prime Agent", "TRAE Work CN",
-    "AStudio", "LM Studio", "Unsloth Studio", "Devin CLI", "Cline", "MiniMax Code", "Command Code", "DuMate"]) {
+    "AStudio", "LM Studio", "Unsloth Studio", "Devin CLI", "Cline", "MiniMax Code", "Command Code", "DeepAI Code", "DuMate"]) {
     assert.ok(readme.includes(tool), `README.md lists ${tool}`);
   }
   for (const option of ["TOKENTRACKER_ACODE_HOME", "TOKENTRACKER_DUMATE_HOME", "TOKENTRACKER_LMSTUDIO_HOME",
@@ -76,7 +76,7 @@ test("marketing logo wall includes the same supported product integrations", () 
   assert.equal(ids.length, TOOL_COUNT);
   assert.equal(new Set(ids).size, TOOL_COUNT, "merged integrations keep unique carousel IDs");
 
-  for (const provider of ["every-code", "acode", "reasonix", "kilocode", "roocode", "zed", "goose", "droid", "qoder", "anythingllm", "dsh", "prime-agent", "trae-cn", "dots", "lmstudio", "unsloth", "devin", "cline", "minimax-code", "command-code", "dumate", "muse"]) {
+  for (const provider of ["every-code", "acode", "reasonix", "kilocode", "roocode", "zed", "goose", "droid", "qoder", "anythingllm", "dsh", "prime-agent", "trae-cn", "dots", "lmstudio", "unsloth", "devin", "cline", "minimax-code", "command-code", "deepai", "dumate", "muse"]) {
     assert.ok(providers.includes(provider), `logo wall includes ${provider}`);
   }
 });
@@ -102,6 +102,7 @@ test("CLI onboarding advertises the same supported integrations", () => {
   assert.ok(SUPPORTED_PROVIDERS.includes("Cline"));
   assert.ok(SUPPORTED_PROVIDERS.includes("MiniMax Code"));
   assert.ok(SUPPORTED_PROVIDERS.includes("Command Code"));
+  assert.ok(SUPPORTED_PROVIDERS.includes("DeepAI Code"));
   assert.ok(SUPPORTED_PROVIDERS.includes("DuMate"));
 });
 
@@ -149,6 +150,7 @@ test("dashboard JSON-LD scripts parse as valid JSON", () => {
   assert.ok(tools.itemListElement.some((item) => item.name === "Cline"));
   assert.ok(tools.itemListElement.some((item) => item.name === "MiniMax Code"));
   assert.ok(tools.itemListElement.some((item) => item.name === "Command Code"));
+  assert.ok(tools.itemListElement.some((item) => item.name === "DeepAI Code"));
   assert.ok(tools.itemListElement.some((item) => item.name === "DuMate"));
   assert.match(supportedClis.acceptedAnswer.text, new RegExp(`${TOOL_COUNT} AI coding tools`));
   assert.match(supportedClis.acceptedAnswer.text, /AStudio/);

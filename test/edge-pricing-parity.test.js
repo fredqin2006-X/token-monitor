@@ -133,7 +133,7 @@ test("Grok 4.7 and Grok 4.7 Build Fast are explicitly priced on the edge too", (
   // Without explicit keys these ids only reached the right numbers through
   // the "grok-4.7" / "grok-4.7"+fast fuzzy matchers, which would silently
   // follow any future edit to the Cursor entries instead of these SKUs.
-  const models = ["grok-4.7", "grok-4.7-build-fast"];
+  const models = ["grok-4.7", "grok-4.7-latest", "grok-4.7-build-fast"];
   for (const name of [CANONICAL, ...MIRRORS]) {
     const { code } = transformSync(extractBlock(name), { loader: "ts", target: "es2020" });
     const edgePricing = vm.runInNewContext(`${code}\ngetModelPricing;`);
@@ -172,7 +172,9 @@ test("canonical pricing block retains regression-prone entries and matcher order
     '"cursor-grok-4.7"',
     '"cursor-grok-4.7-fast"',
     '"grok-4.7"',
+    '"grok-4.7-latest"',
     '"grok-4.7-build-fast"',
+    '"qwen4-max-preview"',
     '"composer-2.5"',
     '"composer-2.5-fast"',
     '"gemini-4-argon"',
@@ -541,19 +543,10 @@ test("all cloud cost paths keep Pi Copilot subscription rows at zero cost", () =
     const source = readEdge(name);
     assert.ok(source.includes('"pi-github-copilot"'), `${name}: Pi Copilot source missing`);
     assert.ok(source.includes('"pi-copilot"'), `${name}: Pi Copilot alias missing`);
-    if (name === "tokentracker-account-model-breakdown.ts") {
-      assert.match(
-        source,
-        /ma\.totalCostUsd \+= subscriptionBacked\s*\? 0/,
-        `${name}: subscription rows must bypass model pricing`,
-      );
-    } else {
-      assert.match(
-        source,
-        /if \(row\.source === "pi-github-copilot" \|\| row\.source === "pi-copilot"\) return 0;/,
-        `${name}: subscription rows must bypass model pricing`,
-      );
-    }
+    assert.match(source,
+      /if \(row\.source === "pi-github-copilot" \|\| row\.source === "pi-copilot"\) return 0;/,
+      `${name}: subscription rows must bypass model pricing`);
+
   }
 });
 
@@ -736,7 +729,7 @@ test("all cloud cost paths retain DeepSeek V4 peak/off-peak pricing tiers", () =
   const breakdown = readEdge("tokentracker-account-model-breakdown.ts");
   assert.match(
     breakdown,
-    /ma\.totalCostUsd \+= subscriptionBacked/,
+    /ma\.totalCostUsd \+= computeRowCost\(row\)/,
     "model breakdown must price each pricing-tier row before collapsing models",
   );
 });

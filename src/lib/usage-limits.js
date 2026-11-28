@@ -43,6 +43,7 @@ const { fetchQoderLimits, fetchQoderCnLimits } = require("./qoder-limits");
 const { fetchArkCodingPlanLimits } = require("./ark-coding-plan-limits");
 const { fetchArkAgentPlanLimits } = require("./ark-agent-plan-limits");
 const { fetchWorkbuddyLimits, fetchWorkbuddyAiLimits } = require("./workbuddy-limits");
+const { fetchCustomCreditLimits, readCreditLimitsConfig } = require("./custom-credits");
 const { fetchDeepseekLimits } = require("./deepseek-limits");
 const { fetchProviderServiceStatus } = require("./provider-status");
 const { resolveKimiProfile } = require("./kimi-profile");
@@ -80,7 +81,7 @@ const USAGE_LIMITS_PROVIDER_IDS = Object.freeze([
   "claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok",
   "copilot", "antigravity", "zcode", "opencodeGo", "commandCode",
   "qoder", "qoderCn", "codingPlan", "agentPlan", "devin",
-  "workbuddy", "workbuddyAi", "deepseek",
+  "workbuddy", "workbuddyAi", "deepseek", "customCredits",
 ]);
 
 // Normalize a caller-supplied hidden-provider list (array, Set, or
@@ -2571,11 +2572,15 @@ async function detectAntigravityProcess({
     sawProcess = true;
     const csrfToken = extractCommandFlag(parsed.command, "--csrf_token") || null;
     const extensionPort = extractFirstNumber(extractCommandFlag(parsed.command, "--extension_server_port"));
+    const hubPort = extractFirstNumber(extractCommandFlag(parsed.command, "--hub-port"));
+    const httpsPort = extractFirstNumber(extractCommandFlag(parsed.command, "--https_server_port"));
     return {
       configured: true,
       pid: parsed.pid,
       csrfToken,
       extensionPort: Number.isFinite(extensionPort) ? extensionPort : null,
+      hubPort: Number.isFinite(hubPort) ? hubPort : null,
+      httpsPort: Number.isFinite(httpsPort) ? httpsPort : null,
     };
   }
 
@@ -3590,22 +3595,183 @@ function normalizeAntigravityQuotaSummary(body) {
   };
 }
 
-async function probeAntigravityPort(port, csrfToken, { timeoutMs, requestFn, scheme = "https", signal } = {}) {
-  try {
-    await requestLocalJson({
-      scheme,
-      port,
-      path: "/exa.language_server_pb.LanguageServerService/GetUnleashData",
-      body: antigravityUnleashBody(),
-      csrfToken,
-      timeoutMs,
-      requestFn,
-      signal,
-    });
-    return true;
-  } catch (_error) {
-    return false;
+// Antigravity 2.34 / agy 1.5.14 removed GetUnleashData (HTTP 404). Probe a
+// short fallback list instead of treating that 404 as "no API port".
+const ANTIGRAVITY_PROBE_ENDPOINTS = Object.freeze([
+  "GetStatus",
+  "GetUnleashData",
+  "GetUserStatus",
+]);
+function antigravityRpcPath(endpoint) {
+  return `/exa.language_server_pb.LanguageServerService/${endpoint}`;
+}
+
+function isAntigravityUnimplementedProbeError(error) {
+  return /^HTTP (404|501)\b/.test(String(error?.message || ""));
+}
+
+function isAntigravityHttpStatusError(error) {
+  const message = String(error?.message || "");
+  return /^HTTP \d{3}\b/.test(message) || message.startsWith("Invalid JSON response");
+}
+
+function isSuccessfulAntigravityProbeBody(endpoint, body) {
+  if (body == null || typeof body !== "object" || Array.isArray(body)) return false;
+  if (endpoint !== "GetUserStatus") return true;
+  const status = body.userStatus;
+  return Boolean(status) && typeof status === "object" && !Array.isArray(status);
+}
+
+function antigravityProbeBody(endpoint) {
+  return endpoint === "GetUnleashData" ? antigravityUnleashBody() : antigravityDefaultBody();
+}
+
+function isUsableAntigravityPort(port) {
+  return Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+function pushUniqueAntigravityPort(ports, port) {
+  if (isUsableAntigravityPort(port) && !ports.includes(port)) ports.push(port);
+}
+
+function declaredAntigravityPorts(processInfo = {}) {
+  const ports = [];
+  for (const port of [processInfo.hubPort, processInfo.httpsPort, processInfo.extensionPort]) {
+    pushUniqueAntigravityPort(ports, port);
   }
+  return ports;
+}
+
+function mergeAntigravityProbePorts(processInfo, discoveredPorts) {
+  const ports = declaredAntigravityPorts(processInfo);
+  for (const port of discoveredPorts || []) pushUniqueAntigravityPort(ports, port);
+  return ports;
+}
+
+function parseAntigravityHubDiscoveryJson(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(raw || ""));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const csrfToken = typeof parsed.csrfToken === "string" ? parsed.csrfToken : "";
+  if (!csrfToken || /\s/.test(csrfToken)) return null;
+  const httpPort = isUsableAntigravityPort(parsed.httpPort) ? parsed.httpPort : null;
+  const httpsPort = isUsableAntigravityPort(parsed.httpsPort) ? parsed.httpsPort : null;
+  if (httpPort == null && httpsPort == null) return null;
+  const pid = Number.isSafeInteger(parsed.pid) && parsed.pid > 0 && parsed.pid <= 0xffffffff
+    ? parsed.pid
+    : null;
+  return { pid, httpPort, httpsPort, csrfToken };
+}
+
+function listAntigravityHubDiscoveryRecords({ home } = {}) {
+  const daemonDir = path.join(home || os.homedir(), ".gemini", "antigravity", "daemon");
+  let entries;
+  try {
+    entries = fs.readdirSync(daemonDir);
+  } catch {
+    return [];
+  }
+  const records = [];
+  for (const name of entries) {
+    if (!/^hub_\d+\.json$/i.test(name)) continue;
+    try {
+      const record = parseAntigravityHubDiscoveryJson(
+        fs.readFileSync(path.join(daemonDir, name), "utf8"),
+      );
+      if (record) records.push(record);
+    } catch {
+      // unreadable or malformed file
+    }
+  }
+  return records;
+}
+
+function applyAntigravityHubRecord(processInfo, record) {
+  if (!record) return processInfo;
+  return {
+    ...processInfo,
+    csrfToken: processInfo.csrfToken || record.csrfToken,
+    hubPort: processInfo.hubPort || record.httpPort,
+    httpsPort: processInfo.httpsPort || record.httpsPort,
+  };
+}
+
+function resolveAntigravityHubDiscovery(processInfo, { home, ports } = {}) {
+  if (!processInfo?.configured || processInfo.error) return processInfo;
+  const records = listAntigravityHubDiscoveryRecords({ home });
+  if (!records.length) return processInfo;
+
+  const byPid = processInfo.pid
+    ? records.filter((record) => record.pid === processInfo.pid)
+    : [];
+  if (byPid.length === 1) return applyAntigravityHubRecord(processInfo, byPid[0]);
+
+  const knownPorts = new Set([
+    ...declaredAntigravityPorts(processInfo),
+    ...(ports || []).filter(isUsableAntigravityPort),
+  ]);
+  if (knownPorts.size > 0) {
+    const byPort = records.filter((record) =>
+      knownPorts.has(record.httpPort) || knownPorts.has(record.httpsPort),
+    );
+    if (byPort.length === 1) return applyAntigravityHubRecord(processInfo, byPort[0]);
+  }
+
+  const record = records.length === 1 ? records[0] : null;
+  if (record && !processInfo.csrfToken && antigravityHubRecordAgrees(processInfo, record, knownPorts)) {
+    return applyAntigravityHubRecord(processInfo, record);
+  }
+  return processInfo;
+}
+
+function antigravityHubRecordAgrees(processInfo, record, knownPorts) {
+  if (!record) return false;
+  if (processInfo?.pid && record.pid && record.pid !== processInfo.pid) return false;
+  if (knownPorts && knownPorts.size > 0) {
+    const sharesPort = knownPorts.has(record.httpPort) || knownPorts.has(record.httpsPort);
+    if (!sharesPort) return false;
+  }
+  return true;
+}
+
+async function probeAntigravityPortResult(port, csrfToken, { timeoutMs, requestFn, scheme = "https", signal } = {}) {
+  const startedAtMs = performance.now();
+  let responded = false;
+  for (const endpoint of ANTIGRAVITY_PROBE_ENDPOINTS) {
+    if (signal?.aborted) return { ok: false, responded };
+    const remainingMs = Number.isFinite(timeoutMs)
+      ? Math.floor(timeoutMs - (performance.now() - startedAtMs))
+      : timeoutMs;
+    if (Number.isFinite(remainingMs) && remainingMs <= 0) return { ok: false, responded };
+    try {
+      const body = await requestLocalJson({
+        scheme,
+        port,
+        path: antigravityRpcPath(endpoint),
+        body: antigravityProbeBody(endpoint),
+        csrfToken,
+        timeoutMs: remainingMs,
+        requestFn,
+        signal,
+      });
+      responded = true;
+      if (isSuccessfulAntigravityProbeBody(endpoint, body)) return { ok: true, responded };
+      return { ok: false, responded };
+    } catch (error) {
+      if (isAntigravityHttpStatusError(error)) responded = true;
+      if (isAntigravityUnimplementedProbeError(error)) continue;
+      return { ok: false, responded };
+    }
+  }
+  return { ok: false, responded };
+}
+
+async function probeAntigravityPort(port, csrfToken, options) {
+  return (await probeAntigravityPortResult(port, csrfToken, options)).ok;
 }
 
 function hasAntigravityInstallEvidence({ home } = {}) {
@@ -3817,6 +3983,91 @@ async function writeAntigravityLinuxSecretRaw(raw, options = {}) {
 // so a native sign-out or account change invalidates the in-memory token.
 let antigravityWindowsCredential = null;
 
+const ANTIGRAVITY_WINDOWS_CREDENTIAL_TARGET = "gemini:antigravity";
+const WINDOWS_CREDENTIAL_BLOB_PREFIX = "agy-cred-b64:";
+
+/** Decode a Windows Credential Manager blob as UTF-8 first, then UTF-16 if needed. */
+function decodeAntigravityWindowsCredentialBlob(bytes) {
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes || []);
+  if (!buffer.length) return null;
+  const utf8 = buffer.toString("utf8").replace(/\0+$/g, "").trim();
+  if (parseAntigravityCredentialPayload(utf8)) return utf8;
+  if (buffer.length >= 2 && buffer.length % 2 === 0) {
+    const utf16 = buffer.toString("utf16le").replace(/\0+$/g, "").trim();
+    if (parseAntigravityCredentialPayload(utf16)) return utf16;
+  }
+  return null;
+}
+
+/** Read the agy Windows Credential Manager entry; missing or unreadable entries return null. */
+function readAntigravityWindowsCredentialRaw({ credentialRunner, timeoutMs = 2000 } = {}) {
+  const runner = typeof credentialRunner === "function" ? credentialRunner : defaultAntigravityWindowsCredentialRunner;
+  if (runner === defaultAntigravityWindowsCredentialRunner && process.platform !== "win32") return null;
+  try {
+    const result = runner(ANTIGRAVITY_WINDOWS_CREDENTIAL_TARGET, { timeoutMs });
+    if (!result || result.error || result.status !== 0) return null;
+    const stdout = typeof result.stdout === "string"
+      ? result.stdout
+      : Buffer.isBuffer(result.stdout)
+        ? result.stdout.toString("utf8")
+        : "";
+    const trimmed = stdout.trim();
+    if (trimmed.startsWith(WINDOWS_CREDENTIAL_BLOB_PREFIX)) {
+      try {
+        return decodeAntigravityWindowsCredentialBlob(
+          Buffer.from(trimmed.slice(WINDOWS_CREDENTIAL_BLOB_PREFIX.length), "base64"),
+        );
+      } catch {
+        return null;
+      }
+    }
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultAntigravityWindowsCredentialRunner(target, { timeoutMs = 2000 } = {}) {
+  if (process.platform !== "win32") return { status: 1, stdout: "" };
+  if (target !== ANTIGRAVITY_WINDOWS_CREDENTIAL_TARGET) return { status: 1, stdout: "" };
+  // CredRead the generic credential whose target is the Windows form of the
+  // macOS Keychain item (service "gemini", account "antigravity").
+  const script = [
+    "Add-Type -TypeDefinition @'",
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "using System.Text;",
+    "public static class AgyCred {",
+    "  [DllImport(\"Advapi32.dll\", SetLastError=true, CharSet=CharSet.Unicode)]",
+    "  public static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr credPtr);",
+    "  [DllImport(\"Advapi32.dll\", SetLastError=true)] public static extern void CredFree(IntPtr cred);",
+    "  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]",
+    "  public struct CREDENTIAL { public int Flags; public int Type; public IntPtr TargetName; public IntPtr Comment; public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public IntPtr TargetAlias; public IntPtr UserName; }",
+    "  public static string ReadGeneric(string target) {",
+    "    IntPtr ptr;",
+    "    if (!CredRead(target, 1, 0, out ptr) || ptr == IntPtr.Zero) return null;",
+    "    try {",
+    "      var cred = Marshal.PtrToStructure<CREDENTIAL>(ptr);",
+    "      if (cred.CredentialBlob == IntPtr.Zero || cred.CredentialBlobSize <= 0) return null;",
+    "      var bytes = new byte[cred.CredentialBlobSize];",
+    "      Marshal.Copy(cred.CredentialBlob, bytes, 0, cred.CredentialBlobSize);",
+    "      return Convert.ToBase64String(bytes);",
+    "    } finally { CredFree(ptr); }",
+    "  }",
+    "}",
+    "'@",
+    "[Console]::Out.Write('agy-cred-b64:' + [AgyCred]::ReadGeneric('gemini:antigravity'))",
+  ].join("\n");
+  return cp.spawnSync("powershell.exe", [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script,
+  ], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
+
 /**
  * Select credentials from token files and the platform keyring. Prefer fresh
  * credentials, then unknown expiry, then the most recently expired candidate.
@@ -3829,6 +4080,7 @@ async function loadAntigravityCredentials({
   commandRunner,
   securityRunner,
   secretToolRunner,
+  credentialRunner,
   nowMs = Date.now(),
   timeoutMs = 2000,
   signal,
@@ -3844,9 +4096,12 @@ async function loadAntigravityCredentials({
     const parsed = parseAntigravityCredentialPayload(raw);
     if (parsed) candidates.push({ ...parsed, source: "keyring", path: null });
   }
-  // A custom home can supply token files, but Credential Manager belongs to
-  // the current Windows user. Don't mix that user's login into another home.
-  if (platform === "win32" && (commandRunner || !home || home === os.homedir())) {
+  if (typeof credentialRunner === "function" && timeoutMs > 0 && !signal?.aborted) {
+    const parsed = parseAntigravityCredentialPayload(readAntigravityWindowsCredentialRaw({ credentialRunner, timeoutMs }));
+    if (parsed) candidates.push({ ...parsed, source: "credential-manager", path: null });
+  } else if (platform === "win32" && (commandRunner || !home || home === os.homedir())) {
+    // A custom home can supply token files, but Credential Manager belongs to
+    // the current Windows user. Don't mix that user's login into another home.
     const raw = await readAntigravityWindowsCredential({ commandRunner, timeoutMs, signal });
     if (raw !== antigravityWindowsCredential?.raw) {
       const parsed = parseAntigravityCredentialPayload(raw);
@@ -4068,6 +4323,7 @@ async function fetchAntigravityRemoteLimits({
   platform = process.platform,
   securityRunner,
   secretToolRunner,
+  credentialRunner,
   fetchImpl = fetch,
   nowMs = Date.now(),
   signal,
@@ -4076,7 +4332,7 @@ async function fetchAntigravityRemoteLimits({
   if (isAntigravityQuotaDisabled()) return null;
   const resolvedCreds = creds !== undefined
     ? creds
-    : await loadAntigravityCredentials({ home, platform, securityRunner, secretToolRunner, nowMs, signal });
+    : await loadAntigravityCredentials({ home, platform, securityRunner, secretToolRunner, credentialRunner, nowMs, signal });
   if (!resolvedCreds) return null;
 
   const loadWithToken = async (accessToken) => {
@@ -4132,11 +4388,11 @@ function antigravityCredentialsNeedReauth(creds, { nowMs, remoteError } = {}) {
  * credentials for reauthentication even when cached quota remains usable.
  * The provider path passes its selected creds to avoid repeating discovery.
  */
-async function antigravityUnavailableResult({ home, nowMs, platform, securityRunner, secretToolRunner, remoteError, creds } = {}) {
+async function antigravityUnavailableResult({ home, nowMs, platform, securityRunner, secretToolRunner, credentialRunner, remoteError, creds } = {}) {
   const cached = readAntigravityLimitsCache({ home, nowMs });
   const resolvedCreds = creds !== undefined
     ? creds
-    : await loadAntigravityCredentials({ home, platform, securityRunner, secretToolRunner, nowMs });
+    : await loadAntigravityCredentials({ home, platform, securityRunner, secretToolRunner, credentialRunner, nowMs });
   if (cached) {
     return antigravityCredentialsNeedReauth(resolvedCreds, { nowMs, remoteError })
       ? { ...cached, auth_action_required: "reauth" }
@@ -4180,6 +4436,7 @@ async function fetchAntigravityLimits({
   platform = process.platform,
   securityRunner,
   secretToolRunner,
+  credentialRunner,
   signal,
 } = {}) {
   if (isAntigravityQuotaDisabled()) return { configured: false, error: null };
@@ -4205,6 +4462,7 @@ async function fetchAntigravityLimits({
     commandRunner,
     securityRunner,
     secretToolRunner,
+    credentialRunner,
     nowMs,
     timeoutMs: budgetedTimeoutMs(platform === "win32" ? ANTIGRAVITY_WINDOWS_CREDENTIAL_TIMEOUT_MS : 2000),
     signal,
@@ -4240,6 +4498,7 @@ async function fetchAntigravityLimits({
           platform,
           securityRunner,
           secretToolRunner,
+          credentialRunner,
           fetchImpl,
           nowMs,
           signal,
@@ -4262,7 +4521,7 @@ async function fetchAntigravityLimits({
     if (processScanTimeoutMs <= 0) {
       throw new Error(ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE);
     }
-    const processInfo = await detectAntigravityProcess({
+    let processInfo = await detectAntigravityProcess({
       commandRunner,
       platform,
       timeoutMs: processScanTimeoutMs,
@@ -4275,6 +4534,7 @@ async function fetchAntigravityLimits({
         platform,
         securityRunner,
         secretToolRunner,
+        credentialRunner,
         remoteError,
         creds,
       });
@@ -4286,12 +4546,17 @@ async function fetchAntigravityLimits({
     if (portScanTimeoutMs <= 0) {
       throw new Error(ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE);
     }
-    const ports = await listAntigravityPorts(processInfo.pid, {
+    const discoveredPorts = await listAntigravityPorts(processInfo.pid, {
       commandRunner,
       platform,
       timeoutMs: portScanTimeoutMs,
       signal,
     });
+    processInfo = resolveAntigravityHubDiscovery(processInfo, {
+      home,
+      ports: discoveredPorts,
+    });
+    const ports = mergeAntigravityProbePorts(processInfo, discoveredPorts);
     let workingPort = null;
     let workingScheme = "https";
     // Each probe draws from the same budget, so a long port list cannot multiply it:
@@ -4299,15 +4564,21 @@ async function fetchAntigravityLimits({
     for (const port of ports) {
       const probeTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
       if (probeTimeoutMs <= 0) break;
-      if (await probeAntigravityPort(port, processInfo.csrfToken, { timeoutMs: probeTimeoutMs, requestFn, signal })) {
+      const httpsProbe = await probeAntigravityPortResult(port, processInfo.csrfToken, { timeoutMs: probeTimeoutMs, requestFn, signal });
+      if (httpsProbe.ok) {
         workingPort = port;
         break;
       }
-      // agy CLI serves both HTTPS and HTTP; no CSRF needed
-      if (!processInfo.csrfToken) {
+      // Skip the plain-HTTP fallback on a port that already answered over TLS.
+      // agy 1.5.17 serves HTTPS on both loopback ports and requires a CSRF
+      // token; probing the same port with HTTP only logs a handshake error.
+      // Still try HTTP when HTTPS never got a response, or when a hub file
+      // advertises this port as HTTP and a CSRF token is known.
+      const tryHttp = !httpsProbe.responded && (!processInfo.csrfToken || port === processInfo.hubPort);
+      if (tryHttp) {
         const httpProbeTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
         if (httpProbeTimeoutMs <= 0) break;
-        if (await probeAntigravityPort(port, null, { timeoutMs: httpProbeTimeoutMs, requestFn, scheme: "http", signal })) {
+        if (await probeAntigravityPort(port, processInfo.csrfToken, { timeoutMs: httpProbeTimeoutMs, requestFn, scheme: "http", signal })) {
           workingPort = port;
           workingScheme = "http";
           break;
@@ -4383,6 +4654,7 @@ async function fetchAntigravityLimits({
       platform,
       securityRunner,
       secretToolRunner,
+      credentialRunner,
       remoteError: remoteError || error,
       creds,
     });
@@ -4463,11 +4735,18 @@ async function getUsageLimits(options = {}) {
   // Resolve current routing before any aggregate cache or in-flight selection.
   // Keep this snapshot for the fetch so a settings change during an await cannot
   // publish one backend's response into another backend's cache partition.
-  const claudeBackend = normalizeHiddenProviders(options.hiddenProviders)?.includes("claude")
+  const hidden = normalizeHiddenProviders(options.hiddenProviders);
+  const claudeBackend = hidden?.includes("claude")
     ? null
     : readCustomBackend({ home: options.home || os.homedir(), env: options.env });
   const customOrigin = claudeBackend?.backend === "custom" ? claudeBackend.backend_origin : null;
-  const selection = usageLimitsSelectionKey(options) + (customOrigin ? `-claude:${customOrigin}` : "");
+  // The CLI and native app can change the same account settings from separate
+  // processes. Bind cached and in-flight responses to the exact settings read.
+  const customCreditsConfig = options.allowCustomCredits === false || hidden?.includes("customCredits")
+    ? null : readCreditLimitsConfig(options);
+  const creditKey = customCreditsConfig?.revision;
+  const selection = usageLimitsSelectionKey(options) + (customOrigin ? `-claude:${customOrigin}` : "")
+    + (creditKey ? `-credits:${creditKey}` : "");
   const cache = cacheBySelection[selection];
   const nowMs = Date.now();
   // Unseen selections (a hidden set never requested before this process's
@@ -4482,6 +4761,7 @@ async function getUsageLimits(options = {}) {
   const promise = fetchUsageLimitsUncached({
     ...options,
     claudeBackend,
+    customCreditsConfig,
     selectionKey: selection,
     cacheGeneration,
   }).finally(() => {
@@ -4515,6 +4795,7 @@ async function fetchUsageLimitsUncached({
   // send the parameter keep getting).
   hiddenProviders = null,
   claudeBackend = null,
+  customCreditsConfig = null,
   // Generation captured by getUsageLimits before the fetch began. A provider
   // key save bumps it, and this fetch must then stop at returning its own
   // result: publishing it would restore pre-save data for every later caller.
@@ -4612,7 +4893,7 @@ async function fetchUsageLimitsUncached({
   // (#956).
   const hiddenSentinel = Promise.resolve({ configured: false });
   const hiddenSettled = Promise.resolve({ status: "fulfilled", value: { configured: false } });
-  const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, claudeServiceStatus] = await Promise.all([
+  const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, customCredits, claudeServiceStatus] = await Promise.all([
     claudeToken && !freshClaudeCache && !claudeRetryAtMs
       ? withProviderTimeout(fetchClaudeUsageLimits(claudeToken, { fetchImpl: providerFetch, maxAttempts: 1 }), "Claude", providerTimeoutMs).then(
           (value) => ({ status: "fulfilled", value }),
@@ -4766,6 +5047,9 @@ async function fetchUsageLimitsUncached({
       "DeepSeek",
       providerTimeoutMs,
     ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    hiddenSet.has("customCredits") ? hiddenSentinel : fetchCustomCreditLimits({
+      config: customCreditsConfig, fetchImpl: providerFetch, nowMs: injectedNowMs,
+    }),
     // Public status-page probe (fail-soft, own 5-min cache in provider-status.js).
     // Only probed for configured accounts — without a token the Claude section
     // never renders, so the reading would have nowhere to go.
@@ -5284,6 +5568,7 @@ async function fetchUsageLimitsUncached({
     // stamps cached_at/stale on both its live and last-good paths, so pass it
     // through verbatim like grok.
     deepseek,
+    customCredits,
   };
 
   for (const [providerName, provider] of Object.entries(data)) {
@@ -5387,6 +5672,9 @@ module.exports = {
   normalizeAntigravityQuotaSummary,
   loadAntigravityCredentials,
   readAntigravityLinuxSecretRaw,
+  readAntigravityWindowsCredentialRaw,
+  decodeAntigravityWindowsCredentialBlob,
+  probeAntigravityPortResult,
   writeAntigravityLinuxSecretRaw,
   refreshAntigravityAccessToken,
   ANTIGRAVITY_OAUTH_CLIENT_ID,
@@ -5397,6 +5685,11 @@ module.exports = {
   parseSsListeningPorts,
   listAntigravityPorts,
   detectAntigravityProcess,
+  parseAntigravityHubDiscoveryJson,
+  listAntigravityHubDiscoveryRecords,
+  resolveAntigravityHubDiscovery,
+  mergeAntigravityProbePorts,
+  probeAntigravityPort,
   fetchAntigravityLimits,
   fetchCopilotLimits,
   readCopilotAuth,
