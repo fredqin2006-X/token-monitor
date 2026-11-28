@@ -216,6 +216,7 @@ const {
 } = require("../lib/scan-roots");
 const { resolveRuntimeConfig, dataBaseUrlFor, isLegacyInsforgeBaseUrl, DEFAULT_BASE_URL, CLOUDFLARE_API_URL } = require("../lib/runtime-config");
 const { resolveDeviceTokenPresence } = require("../lib/cloud-device-token");
+const { syncVpsClaudeTranscripts, resolveVpsClaudeMirrorDir } = require("../lib/vps-claude");
 
 function formatSyncUploadSummaryLine({ runtimeDeviceToken, uploadResult, tokenPresentOnDisk }) {
   if (runtimeDeviceToken) {
@@ -1182,9 +1183,34 @@ async function cmdSync(argv, context = {}) {
     openclawResult.bucketsQueued += openclawFallback.bucketsQueued;
 
     let claudeFiles = [];
+    let effectiveClaudeProjectsDirs = claudeProjectsDirs;
     if (sourceAllowed("claude")) {
+      let vpsMirrorRoot = null;
+      try {
+        const vpsSyncResult = await syncVpsClaudeTranscripts({
+          home,
+          trackerDir,
+          force: !opts.auto,
+          timeoutMs: opts.auto ? 25_000 : 60_000,
+        });
+        vpsMirrorRoot = vpsSyncResult?.mirrorRoot || null;
+        if (vpsSyncResult?.ok === false && vpsSyncResult.error && !opts.auto) {
+          warnProviderParseFailure("VPS Claude mirror", new Error(vpsSyncResult.error), opts);
+        }
+      } catch (err) {
+        warnProviderParseFailure("VPS Claude mirror", err, opts);
+      }
+      if (!vpsMirrorRoot) {
+        vpsMirrorRoot = resolveVpsClaudeMirrorDir({ home, trackerDir });
+      }
+      if (vpsMirrorRoot) {
+        effectiveClaudeProjectsDirs = appendUniqueDirs(effectiveClaudeProjectsDirs, [
+          path.join(vpsMirrorRoot, "projects"),
+        ]);
+      }
+
       const seenClaudeFiles = new Set();
-      for (const dir of claudeProjectsDirs) {
+      for (const dir of effectiveClaudeProjectsDirs) {
         for (const f of await listClaudeProjectFiles(dir)) {
           if (!seenClaudeFiles.has(f)) {
             seenClaudeFiles.add(f);
@@ -1235,7 +1261,7 @@ async function cmdSync(argv, context = {}) {
           queueStatePath,
           projectQueuePath,
           projectQueueStatePath,
-          rootDirs: claudeProjectsDirs,
+          rootDirs: effectiveClaudeProjectsDirs,
         });
       }
     }

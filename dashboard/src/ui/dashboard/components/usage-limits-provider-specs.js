@@ -34,6 +34,11 @@ export const PROVIDER_LIMIT_SPECS = {
       ];
     },
   },
+  claudeVps: {
+    windows(data) {
+      return PROVIDER_LIMIT_SPECS.claude.windows(data);
+    },
+  },
   codex: {
     extra: "codex_meta",
     windows(data) {

@@ -1,0 +1,515 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const cp = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { describe, it } = require("node:test");
+
+const {
+  PYTHON_SFTP_HELPER,
+  VPS_CLAUDE_CONFIG_FILE,
+  fetchVpsClaudeLimits,
+  readVpsClaudeConfig,
+  shortenRemoteProjectDir,
+  syncVpsClaudeTranscripts,
+} = require("../src/lib/vps-claude");
+const {
+  USAGE_LIMITS_PROVIDER_IDS,
+  getUsageLimits,
+  resetUsageLimitsCache,
+} = require("./helpers/usage-limits");
+
+function makeTempHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-vps-claude-"));
+}
+
+function writeVpsConfig(home, overrides = {}) {
+  const trackerDir = path.join(home, ".tokentracker", "tracker");
+  const knownHostsPath = path.join(home, ".ssh", "known_hosts");
+  fs.mkdirSync(trackerDir, { recursive: true });
+  fs.mkdirSync(path.dirname(knownHostsPath), { recursive: true });
+  fs.writeFileSync(knownHostsPath, "192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAtest\n", "utf8");
+  const config = {
+    enabled: true,
+    host: "192.0.2.10",
+    port: 22,
+    username: "root",
+    password: "super-secret-vps-password",
+    remoteHome: "/home/workspace",
+    knownHostsPath,
+    syncTranscripts: true,
+    syncIntervalMs: 60_000,
+    ...overrides,
+  };
+  fs.writeFileSync(path.join(trackerDir, VPS_CLAUDE_CONFIG_FILE), JSON.stringify(config, null, 2), "utf8");
+  return { trackerDir, config };
+}
+
+describe("vps-claude passive quota & transcript mirror", () => {
+  it("returns exact 1-key not-configured sentinel when config is absent or disabled", async () => {
+    const tmp = makeTempHome();
+    try {
+      let runnerCalls = 0;
+      const commandRunner = () => {
+        runnerCalls += 1;
+        return { status: 0, stdout: "{}" };
+      };
+
+      const absent = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner });
+      assert.deepEqual(absent, { configured: false });
+      assert.deepEqual(Object.keys(absent), ["configured"]);
+      assert.equal(runnerCalls, 0);
+
+      writeVpsConfig(tmp, { enabled: false });
+      const disabled = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner });
+      assert.deepEqual(disabled, { configured: false });
+      assert.equal(readVpsClaudeConfig({ home: tmp, env: {} }), null);
+      assert.equal(runnerCalls, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("parses primary .claude.json utilization cleanly and keeps secrets out of argv and errors", async () => {
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp);
+      const nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+      const calls = [];
+      const commandRunner = (cmd, args, opts) => {
+        calls.push({ cmd, args, opts });
+        const payload = JSON.parse(opts.input);
+        assert.equal(payload.action, "read_limits");
+        assert.equal(payload.password, "super-secret-vps-password");
+        assert.ok(!args.join(" ").includes("super-secret-vps-password"));
+        assert.ok(PYTHON_SFTP_HELPER.includes("RejectPolicy"));
+        assert.ok(PYTHON_SFTP_HELPER.includes("compress=True"));
+        assert.ok(PYTHON_SFTP_HELPER.includes("src.prefetch("));
+        assert.ok(PYTHON_SFTP_HELPER.includes('"subagents"'));
+        assert.ok(!PYTHON_SFTP_HELPER.includes("exec_command"));
+        return {
+          status: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            ok: true,
+            claudeJson: {
+              oauthAccountUuid: "acct-111",
+              cachedUsageUtilization: {
+                fetchedAtMs: nowMs - 60_000,
+                accountUuid: "acct-111",
+                utilization: {
+                  five_hour: { utilization: 14, resets_at: new Date(nowMs + 4 * 3600_000).toISOString() },
+                  seven_day: { utilization: 27, resets_at: new Date(nowMs + 5 * 86400_000).toISOString() },
+                  seven_day_opus: { utilization: 5, resets_at: new Date(nowMs + 5 * 86400_000).toISOString() },
+                  limits: [
+                    { kind: "weekly_scoped", scope: { model: { display_name: "Sonnet" } }, percent: 9, resets_at: new Date(nowMs + 5 * 86400_000).toISOString() },
+                  ],
+                  extra_usage: { is_enabled: false },
+                },
+              },
+            },
+            credentialsMeta: { subscriptionType: "pro", rateLimitTier: "default_claude_pro" },
+            snapshotJson: null,
+          }),
+        };
+      };
+
+      const res = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner, nowMs });
+      assert.equal(calls.length, 1);
+      assert.equal(res.configured, true);
+      assert.equal(res.error, null);
+      assert.equal(res.plan_type, "pro");
+      assert.equal(res.five_hour.utilization, 14);
+      assert.equal(res.seven_day.utilization, 27);
+      assert.equal(res.seven_day_opus.utilization, 5);
+      assert.equal(res.weekly_scoped?.[0]?.label, "Sonnet");
+      assert.equal(res.cached, true);
+      assert.equal(res.stale, false);
+      assert.equal(res.source, "vps-cache");
+
+      // Subsequent poll inside 60s fresh TTL uses local cache without respawning SSH.
+      const cachedRes = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner, nowMs: nowMs + 15_000 });
+      assert.equal(calls.length, 1);
+      assert.equal(cachedRes.five_hour.utilization, 14);
+
+      // Force refresh punches through the fresh TTL.
+      await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner, nowMs: nowMs + 15_000, forceRefresh: true });
+      assert.equal(calls.length, 2);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects mismatched accountUuid and falls back to subscription-snapshot.json or error", async () => {
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp);
+      const nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+      const commandRunner = () => ({
+        status: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          ok: true,
+          claudeJson: {
+            oauthAccountUuid: "acct-new",
+            cachedUsageUtilization: {
+              fetchedAtMs: nowMs - 30_000,
+              accountUuid: "acct-old",
+              utilization: {
+                five_hour: { utilization: 88, resets_at: new Date(nowMs + 3600_000).toISOString() },
+              },
+            },
+          },
+          credentialsMeta: { subscriptionType: "max", rateLimitTier: "default_claude_max_5x" },
+          snapshotJson: {
+            state: "available",
+            sampled_at: Math.floor((nowMs - 60_000) / 1000),
+            windows: {
+              five_hour: { used: 12 },
+              seven_day: { used: 31 },
+            },
+          },
+        }),
+      });
+
+      const res = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner, nowMs });
+      assert.equal(res.configured, true);
+      assert.equal(res.error, null);
+      assert.equal(res.plan_type, "max");
+      assert.equal(res.five_hour.utilization, 12);
+      assert.equal(res.five_hour.resets_at, null);
+      assert.equal(res.seven_day.utilization, 31);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers newer subscription-snapshot.json while preserving valid primary resets_at and tolerates expired resets", async () => {
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp);
+      const nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+      const primaryFiveReset = new Date(nowMs + 3600_000).toISOString();
+      const expiredSevenReset = new Date(nowMs - 600_000).toISOString();
+      const commandRunner = () => ({
+        status: 0,
+        stderr: "",
+        stdout: JSON.stringify({
+          ok: true,
+          claudeJson: {
+            oauthAccountUuid: "acct-1",
+            cachedUsageUtilization: {
+              fetchedAtMs: nowMs - 3600_000,
+              accountUuid: "acct-1",
+              utilization: {
+                five_hour: { utilization: 10, resets_at: primaryFiveReset },
+                seven_day: { utilization: 20, resets_at: expiredSevenReset },
+              },
+            },
+          },
+          credentialsMeta: null,
+          snapshotJson: {
+            state: "available",
+            sampled_at: Math.floor((nowMs - 120_000) / 1000),
+            windows: {
+              five_hour: { used: 22.5 },
+              seven_day: { used: 41.0 },
+            },
+          },
+        }),
+      });
+
+      const newerSnap = await fetchVpsClaudeLimits({ home: tmp, env: {}, commandRunner, nowMs });
+      assert.equal(newerSnap.five_hour.utilization, 22.5);
+      assert.equal(newerSnap.five_hour.resets_at, primaryFiveReset);
+      assert.equal(newerSnap.seven_day.utilization, 41);
+      assert.equal(newerSnap.seven_day.resets_at, null);
+
+      // Even when primary's resets_at has elapsed, windows remain visible with stale: true.
+      const primaryOnlyElapsed = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        forceRefresh: true,
+        nowMs,
+        commandRunner: () => ({
+          status: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            ok: true,
+            claudeJson: {
+              oauthAccountUuid: "acct-1",
+              cachedUsageUtilization: {
+                fetchedAtMs: nowMs - 60_000,
+                accountUuid: "acct-1",
+                utilization: {
+                  five_hour: { utilization: 33, resets_at: expiredSevenReset },
+                  seven_day: { utilization: 44, resets_at: primaryFiveReset },
+                },
+              },
+            },
+            credentialsMeta: { subscriptionType: "pro" },
+            snapshotJson: null,
+          }),
+        }),
+      });
+      assert.equal(primaryOnlyElapsed.error, null);
+      assert.equal(primaryOnlyElapsed.stale, true);
+      assert.equal(primaryOnlyElapsed.five_hour.utilization, 33);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to disk cache on SSH error and redacts password if no cache exists", async () => {
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp);
+      const nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+
+      // Without cache, error omits the secret password.
+      const firstErr = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        nowMs,
+        commandRunner: () => ({
+          status: 1,
+          stdout: "",
+          stderr: "Auth failed for super-secret-vps-password on 192.0.2.10",
+        }),
+      });
+      assert.equal(firstErr.configured, true);
+      assert.ok(firstErr.error.includes("[REDACTED]"));
+      assert.ok(!firstErr.error.includes("super-secret-vps-password"));
+
+      // Populate cache via good fetch, then fail SSH after fresh TTL expires.
+      await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        nowMs,
+        commandRunner: () => ({
+          status: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            claudeJson: {
+              oauthAccountUuid: "acct-1",
+              cachedUsageUtilization: {
+                fetchedAtMs: nowMs - 10_000,
+                accountUuid: "acct-1",
+                utilization: {
+                  five_hour: { utilization: 19, resets_at: new Date(nowMs + 7200_000).toISOString() },
+                },
+              },
+            },
+          }),
+        }),
+      });
+
+      const cachedFallback = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        nowMs: nowMs + 120_000,
+        commandRunner: () => ({ status: 1, stdout: "", stderr: "Connection timed out" }),
+      });
+      assert.equal(cachedFallback.configured, true);
+      assert.equal(cachedFallback.error, null);
+      assert.equal(cachedFallback.five_hour.utilization, 19);
+      assert.equal(cachedFallback.stale, true);
+      assert.equal(cachedFallback.source, "disk-cache");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shortens long Safe Code project dirs below Windows MAX_PATH consistently in JS and Python", () => {
+    const longRemote = "-home-workspace--config-safe-code-cloudcli-projects-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-FREDDESKTOP---Claude-Desktop---Alignment-Demo-optimizing";
+    const shortened = shortenRemoteProjectDir(longRemote);
+    assert.ok(shortened.startsWith("vps-"));
+    assert.ok(shortened.length <= 49, `shortened len ${shortened.length} should stay <= 49`);
+    const sampleFullPath = path.join(
+      "C:\\Users\\ExampleUser\\.tokentracker\\tracker\\vps-claude-mirror\\projects",
+      shortened,
+      "12345678-1234-1234-1234-1234567890ab",
+      "subagents",
+      "agent-a1b2c3d4e5f67890.jsonl",
+    );
+    assert.ok(sampleFullPath.length < 220, `expected < 220 chars, got ${sampleFullPath.length}`);
+
+    const emptyRes = shortenRemoteProjectDir("-home-workspace-");
+    assert.match(emptyRes, /^vps-project-[a-f0-9]{12}$/);
+
+    // Verify Python's shorten_remote_project_dir implementation agrees byte-for-byte.
+    const samples = [longRemote, "-home-workspace-", "-root-my_app", "custom dir/with spaces!"];
+    const pyCheck = [
+      "import json, sys, hashlib, re",
+      "src = open(sys.argv[1], 'r', encoding='utf-8').read()",
+      "m = re.search(r'def shorten_remote_project_dir\\(remote_dir_name\\):([\\s\\S]*?)\\ndef ', src)",
+      "ns = {'hashlib': hashlib, 're': re}",
+      "exec('def shorten_remote_project_dir(remote_dir_name):' + m.group(1), ns)",
+      "sys.stdout.write(json.dumps([ns['shorten_remote_project_dir'](s) for s in json.loads(sys.argv[2])]))",
+    ].join("\n");
+    const tmpPy = path.join(os.tmpdir(), `vps-py-helper-${process.pid}.txt`);
+    fs.writeFileSync(tmpPy, PYTHON_SFTP_HELPER, "utf8");
+    try {
+      let pyOut = cp.spawnSync("python", ["-c", pyCheck, tmpPy, JSON.stringify(samples)], { encoding: "utf8" });
+      if (pyOut.error?.code === "ENOENT") {
+        pyOut = cp.spawnSync("py", ["-3", "-c", pyCheck, tmpPy, JSON.stringify(samples)], { encoding: "utf8" });
+      }
+      if (!pyOut.error && pyOut.status === 0) {
+        assert.deepEqual(JSON.parse(pyOut.stdout), samples.map(shortenRemoteProjectDir));
+      }
+    } finally {
+      fs.rmSync(tmpPy, { force: true });
+    }
+  });
+
+  it("throttles and persists incremental transcript mirror state cleanly and fails soft", async () => {
+    const tmp = makeTempHome();
+    try {
+      const { config } = writeVpsConfig(tmp);
+      const nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+      let calls = 0;
+
+      const runner = (_cmd, _args, opts) => {
+        calls += 1;
+        const payload = JSON.parse(opts.input);
+        assert.equal(payload.action, "sync_transcripts");
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            scanned: 2,
+            downloaded: 2,
+            unchanged: 0,
+            files: {
+              "proj/session-1.jsonl": { localRelPath: "vps-proj-1234567890ab/session-1.jsonl", size: 120, mtime: 1000 },
+            },
+            errors: [],
+          }),
+        };
+      };
+
+      const first = await syncVpsClaudeTranscripts({ home: tmp, env: {}, commandRunner: runner, nowMs });
+      assert.equal(first.ok, true);
+      assert.equal(first.partial, false);
+      assert.equal(first.downloaded, 2);
+      assert.ok(fs.existsSync(path.join(config.mirrorDir || path.join(tmp, ".tokentracker", "tracker", "vps-claude-mirror"), "projects")));
+      assert.equal(calls, 1);
+
+      // Partial soft-budget exit preserves incremental state cleanly.
+      const partialRes = await syncVpsClaudeTranscripts({
+        home: tmp,
+        env: {},
+        force: true,
+        nowMs: nowMs + 5_000,
+        timeoutMs: 12_000,
+        commandRunner: (_cmd, _args, opts) => {
+          const payload = JSON.parse(opts.input);
+          assert.equal(payload.softBudgetSec, 8);
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              scanned: 3,
+              downloaded: 1,
+              unchanged: 1,
+              partial: true,
+              files: {
+                "proj/session-2.jsonl": { localRelPath: "vps-proj-1234567890ab/session-2.jsonl", size: 50, mtime: 1001 },
+              },
+              errors: [],
+            }),
+          };
+        },
+      });
+      assert.equal(partialRes.ok, true);
+      assert.equal(partialRes.partial, true);
+      const stateAfterPartial = JSON.parse(fs.readFileSync(path.join(tmp, ".tokentracker", "tracker", "vps-claude-mirror-state.json"), "utf8"));
+      assert.ok(stateAfterPartial.files["proj/session-1.jsonl"]);
+      assert.ok(stateAfterPartial.files["proj/session-2.jsonl"]);
+
+      // Throttled within syncIntervalMs when force=false.
+      const throttled = await syncVpsClaudeTranscripts({ home: tmp, env: {}, commandRunner: runner, nowMs: nowMs + 10_000 });
+      assert.equal(throttled.throttled, true);
+      assert.equal(calls, 1);
+
+      // Fail-soft on error with force=true retains state cleanly and redacts password.
+      const failSoft = await syncVpsClaudeTranscripts({
+        home: tmp,
+        env: {},
+        force: true,
+        nowMs: nowMs + 20_000,
+        commandRunner: () => ({ status: 1, stdout: "", stderr: "fail super-secret-vps-password" }),
+      });
+      assert.equal(failSoft.ok, false);
+      assert.ok(failSoft.error.includes("[REDACTED]"));
+      assert.ok(!failSoft.error.includes("super-secret-vps-password"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("integrates with getUsageLimits visibility gating and plan_label formatting", async () => {
+    resetUsageLimitsCache();
+    const tmp = makeTempHome();
+    try {
+      writeVpsConfig(tmp);
+      let calls = 0;
+      const commandRunner = (_cmd, _args, opts) => {
+        calls += 1;
+        const payload = JSON.parse(opts?.input || "{}");
+        if (payload.action === "read_limits") {
+          const nowMs = Date.now();
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              claudeJson: {
+                oauthAccountUuid: "acct-vps",
+                cachedUsageUtilization: {
+                  fetchedAtMs: nowMs - 5_000,
+                  accountUuid: "acct-vps",
+                  utilization: {
+                    five_hour: { utilization: 15, resets_at: new Date(nowMs + 3600_000).toISOString() },
+                    seven_day: { utilization: 40, resets_at: new Date(nowMs + 86400_000).toISOString() },
+                  },
+                },
+              },
+              credentialsMeta: { subscriptionType: "pro" },
+              snapshotJson: null,
+            }),
+          };
+        }
+        return { status: 1, stdout: "", stderr: "" };
+      };
+
+      const hidden = await getUsageLimits({
+        home: tmp,
+        platform: "linux",
+        env: {},
+        hiddenProviders: [...USAGE_LIMITS_PROVIDER_IDS],
+        commandRunner,
+      });
+      assert.equal(calls, 0);
+      assert.deepEqual(hidden.claudeVps, { configured: false });
+
+      resetUsageLimitsCache();
+      const visibleOnlyVps = await getUsageLimits({
+        home: tmp,
+        platform: "linux",
+        env: {},
+        hiddenProviders: USAGE_LIMITS_PROVIDER_IDS.filter((id) => id !== "claudeVps"),
+        commandRunner,
+      });
+      assert.equal(calls, 1);
+      assert.equal(visibleOnlyVps.claudeVps.configured, true);
+      assert.equal(visibleOnlyVps.claudeVps.plan_label, "Pro");
+      assert.equal(visibleOnlyVps.claudeVps.five_hour.utilization, 15);
+      assert.equal(visibleOnlyVps.claudeVps.provenance.source, "vps-cache");
+      assert.equal(visibleOnlyVps.claudeVps.provenance.confidence, "observed");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

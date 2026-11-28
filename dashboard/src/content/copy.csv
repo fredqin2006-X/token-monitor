@@ -798,6 +798,7 @@ limits.label.grok_voice,ui,LimitsPage,UsageLimitsPanel,grok_voice,"Voice",,activ
 limits.label.grok_cursor,ui,LimitsPage,UsageLimitsPanel,grok_cursor,"Cursor",,active
 limits.grok.shares_are_used,ui,LimitsPage,UsageLimitsPanel,shares_are_used,"Product shares are portions of the amount used.",,active
 limits.provider.claude,ui,LimitsPage,UsageLimitsPanel,provider_claude,"Claude",,active
+limits.provider.claude_vps,ui,LimitsPage,UsageLimitsPanel,provider_claude_vps,"Claude Code (VPS)",,active
 limits.provider.codex,ui,LimitsPage,UsageLimitsPanel,provider_codex,"Codex",,active
 limits.provider.cursor,ui,LimitsPage,UsageLimitsPanel,provider_cursor,"Cursor",,active
 limits.provider.gemini,ui,LimitsPage,UsageLimitsPanel,provider_gemini,"Gemini",,active
@@ -846,6 +847,7 @@ limits.label.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cache
 limits.tooltip.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live_tooltip,"Real-time limits retrieved from your Antigravity Google account.",,active
 limits.tooltip.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached_tooltip,"Cached limits. Refreshes from your Antigravity login; the app does not need to be open.",,active
 limits.tooltip.qoder_cached,ui,LimitsPage,UsageLimitsPanel,qoder_cached_tooltip,"Cached limits. Run Qoder to refresh.",,active
+limits.tooltip.claude_vps_cached,ui,LimitsPage,UsageLimitsPanel,tooltip_claude_vps_cached,"Passively read from VPS Claude Code cache. No requests are sent to Claude.",,active
 limits.bar.sub_one_percent,ui,LimitsPage,UsageLimitsPanel,bar_sub_one_percent,"<1",,active
 limits.status.not_connected,ui,LimitsPage,UsageLimitsPanel,status_not_connected,"Not connected",,active
 limits.status.no_data,ui,LimitsPage,UsageLimitsPanel,status_no_data,"No live limit data returned",,active

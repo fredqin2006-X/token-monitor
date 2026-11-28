@@ -1092,6 +1092,7 @@ function renderProviderGroup(id, data, mode, expanded, onToggle, subscription = 
       expanded, onToggle, subscription, now, mode);
   }
   if (id === "customCredits" && !data?.configured && !subscription) return null;
+  if (id === "claudeVps" && !data?.configured && !subscription) return null;
   if (!data?.configured) {
     return renderUnlinkedProvider(
       id,
@@ -1205,6 +1206,16 @@ function renderProviderGroup(id, data, mode, expanded, onToggle, subscription = 
         age={ago(data.cached_at)}
         tone="cached"
         tooltip={copy("limits.tooltip.ark_cached")}
+      />
+    );
+  }
+  if (!badge && id === "claudeVps" && data.cached) {
+    badge = (
+      <StatusBadge
+        label={copy("limits.label.antigravity_cached")}
+        age={ago(data.cached_at)}
+        tone={data.stale ? "stale" : "cached"}
+        tooltip={copy("limits.tooltip.claude_vps_cached")}
       />
     );
   }
@@ -1682,8 +1693,8 @@ function useWidestLabelWidth(containerRef) {
   return labelWidth;
 }
 
-export function UsageLimitsPanel({ claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan, devin, workbuddy, workbuddyAi, deepseek, customCredits, order, visibility, displayMode, subscriptions = [], showSubscriptions = true, onProviderKeySaved = null }) {
-  const dataById = { claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan, devin, workbuddy, workbuddyAi, deepseek, customCredits };
+export function UsageLimitsPanel({ claude, claudeVps, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan, devin, workbuddy, workbuddyAi, deepseek, customCredits, order, visibility, displayMode, subscriptions = [], showSubscriptions = true, onProviderKeySaved = null }) {
+  const dataById = { claude, claudeVps, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan, devin, workbuddy, workbuddyAi, deepseek, customCredits };
   const containerRef = useRef(null);
   const labelWidth = useWidestLabelWidth(containerRef);
   const [expandedId, setExpandedId] = useState(null);

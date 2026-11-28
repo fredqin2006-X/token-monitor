@@ -1648,3 +1648,30 @@ it("shows the custom gateway's credit budgets, missing dates and billing sources
   expect(screen.getByRole("img", { name: /06-05/ })).toHaveAccessibleName(/no .*data/i);
   expect(screen.getAllByRole("img", { name: /^2026-/ })).toHaveLength(31);
 });
+
+it("hides claudeVps when not configured and renders passive cached bars when configured", () => {
+  setCopyLocale(EN_LOCALE);
+  const { rerender } = render(
+    createElement(UsageLimitsPanel, { claudeVps: { configured: false }, order: ["claudeVps"] }),
+  );
+  expect(screen.queryByText(/Claude Code \(VPS\)/)).not.toBeInTheDocument();
+
+  rerender(
+    createElement(UsageLimitsPanel, {
+      order: ["claudeVps"],
+      claudeVps: {
+        configured: true,
+        plan_label: "Pro",
+        cached: true,
+        stale: false,
+        cached_at: new Date(Date.now() - 120_000).toISOString(),
+        five_hour: { utilization: 18, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
+        seven_day: { utilization: 34, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
+      },
+    }),
+  );
+  expect(screen.getByRole("button", { name: /Claude Code \(VPS\) Pro/ })).toBeInTheDocument();
+  expect(screen.getByText("18%")).toBeInTheDocument();
+  expect(screen.getByText("34%")).toBeInTheDocument();
+  expect(screen.getByText(new RegExp(`^${copy("limits.label.antigravity_cached")}`))).toBeInTheDocument();
+});

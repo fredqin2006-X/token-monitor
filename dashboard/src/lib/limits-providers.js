@@ -23,11 +23,13 @@ export const LIMIT_PROVIDER_IDS = [
   "workbuddyAi",
   "deepseek",
   "customCredits",
+  "claudeVps",
 ];
 
 /** Keys for ProviderIcon — mono logos use inline SVG; colored logos use /brand-logos/. */
 export const LIMIT_PROVIDER_ICON_KEYS = {
   claude: "CLAUDE",
+  claudeVps: "CLAUDE",
   codex: "CODEX",
   cursor: "CURSOR",
   gemini: "GEMINI",
@@ -70,6 +72,8 @@ export function limitProviderName(id) {
   switch (id) {
     case "claude":
       return copy("limits.provider.claude");
+    case "claudeVps":
+      return copy("limits.provider.claude_vps");
     case "codex":
       return copy("limits.provider.codex");
     case "cursor":

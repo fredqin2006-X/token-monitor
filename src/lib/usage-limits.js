@@ -45,6 +45,7 @@ const { fetchArkAgentPlanLimits } = require("./ark-agent-plan-limits");
 const { fetchWorkbuddyLimits, fetchWorkbuddyAiLimits } = require("./workbuddy-limits");
 const { fetchCustomCreditLimits, readCreditLimitsConfig } = require("./custom-credits");
 const { fetchDeepseekLimits } = require("./deepseek-limits");
+const { fetchVpsClaudeLimits, mapClaudeUsageBody } = require("./vps-claude");
 const { fetchProviderServiceStatus } = require("./provider-status");
 const { resolveKimiProfile } = require("./kimi-profile");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
@@ -81,7 +82,7 @@ const USAGE_LIMITS_PROVIDER_IDS = Object.freeze([
   "claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok",
   "copilot", "antigravity", "zcode", "opencodeGo", "commandCode",
   "qoder", "qoderCn", "codingPlan", "agentPlan", "devin",
-  "workbuddy", "workbuddyAi", "deepseek", "customCredits",
+  "workbuddy", "workbuddyAi", "deepseek", "customCredits", "claudeVps",
 ]);
 
 // Normalize a caller-supplied hidden-provider list (array, Set, or
@@ -381,34 +382,6 @@ function formatClaudeRateLimitMessage(retryAfterSec) {
   return "Claude API rate limited (429) — retry shortly.";
 }
 
-// Model-scoped weekly windows (e.g. Fable) arrive only in the newer generic `limits`
-// array (`kind: "weekly_scoped"` + `scope.model.display_name`) — the legacy top-level
-// fields (`seven_day_opus` etc.) stay null for them. Extract them into
-// `weekly_scoped: [{ label, utilization, resets_at }]`. Entries that duplicate a
-// populated legacy field (an "Opus" scoped entry alongside `seven_day_opus`) are
-// dropped so the same window never renders twice.
-function extractClaudeScopedWeekly(body) {
-  if (!Array.isArray(body?.limits)) return null;
-  const out = [];
-  for (const entry of body.limits) {
-    if (!entry || typeof entry !== "object" || entry.kind !== "weekly_scoped") continue;
-    const model = entry.scope?.model;
-    const label = typeof model?.display_name === "string" && model.display_name.trim()
-      ? model.display_name.trim()
-      : typeof model?.id === "string" && model.id.trim() ? model.id.trim() : null;
-    if (!label) continue;
-    if (body.seven_day_opus && label.toLowerCase() === "opus") continue;
-    const utilization = Number(entry.percent);
-    if (!Number.isFinite(utilization)) continue;
-    out.push({
-      label,
-      utilization,
-      resets_at: typeof entry.resets_at === "string" ? entry.resets_at : null,
-    });
-  }
-  return out.length > 0 ? out : null;
-}
-
 // Shared by the 401 path below and by the blank-credential path in getUsageLimits:
 // both mean "the CLI login no longer works", and both are fixed the same way.
 const CLAUDE_AUTH_EXPIRED_MESSAGE = "Claude token expired — run `claude` once to refresh.";
@@ -447,17 +420,6 @@ async function fetchClaudeUsageLimits(accessToken, { fetchImpl = fetch, maxAttem
     const body = await res.json();
     return mapClaudeUsageBody(body);
   }
-}
-
-/** Map an /api/oauth/usage body (live, or Claude Code's cached copy) onto the limits shape. */
-function mapClaudeUsageBody(body) {
-  return {
-    five_hour: body?.five_hour ?? null,
-    seven_day: body?.seven_day ?? null,
-    seven_day_opus: body?.seven_day_opus ?? null,
-    weekly_scoped: extractClaudeScopedWeekly(body),
-    extra_usage: body?.extra_usage ?? null,
-  };
 }
 
 // Classify a wham window by `limit_window_seconds` rather than its slot name.
@@ -4893,13 +4855,27 @@ async function fetchUsageLimitsUncached({
   // (#956).
   const hiddenSentinel = Promise.resolve({ configured: false });
   const hiddenSettled = Promise.resolve({ status: "fulfilled", value: { configured: false } });
-  const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, customCredits, claudeServiceStatus] = await Promise.all([
+  const [claudeResult, claudeVps, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, customCredits, claudeServiceStatus] = await Promise.all([
     claudeToken && !freshClaudeCache && !claudeRetryAtMs
       ? withProviderTimeout(fetchClaudeUsageLimits(claudeToken, { fetchImpl: providerFetch, maxAttempts: 1 }), "Claude", providerTimeoutMs).then(
           (value) => ({ status: "fulfilled", value }),
           (reason) => ({ status: "rejected", reason }),
         )
       : Promise.resolve(null),
+    hiddenSet.has("claudeVps") ? hiddenSentinel : withAbortableProviderTimeout(
+      (signal) => fetchVpsClaudeLimits({
+        home,
+        trackerDir,
+        env,
+        commandRunner,
+        nowMs,
+        providerTimeoutMs,
+        forceRefresh,
+        signal,
+      }),
+      "Claude Code (VPS)",
+      providerTimeoutMs,
+    ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     codexToken
       ? fetchCodexUsageLimits(codexToken, {
           fetchImpl: providerFetch,
@@ -5528,6 +5504,7 @@ async function fetchUsageLimitsUncached({
   const data = {
     fetched_at: new Date(nowMs).toISOString(),
     claude: claude.limits_status === "not_applicable" ? claude : withPlanLabel(claude, claudePlanType, "Claude"),
+    claudeVps: withPlanLabel(claudeVps, claudeVps?.plan_type, "Claude"),
     codex: withPlanLabel(codex, codex.plan_type, "Codex"),
     cursor: withPlanLabel(cursorLimits, cursorLimits.membership_type, "Cursor"),
     // Kimi's subType (TYPE_PURCHASE/TYPE_EVENT) is the credit *source*, not a plan

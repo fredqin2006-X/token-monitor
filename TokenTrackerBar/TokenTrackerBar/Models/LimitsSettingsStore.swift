@@ -36,10 +36,11 @@ final class LimitsSettingsStore: ObservableObject {
     static let shared = LimitsSettingsStore(userDefaults: .standard)
 
     /// All known provider identifiers, in default display order.
-    static let allProviders: [String] = ["claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok", "copilot", "antigravity", "zcode", "opencodeGo", "commandCode", "qoder", "qoderCn", "codingPlan", "agentPlan", "devin", "workbuddy", "workbuddyAi", "deepseek", "customCredits"]
+    static let allProviders: [String] = ["claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok", "copilot", "antigravity", "zcode", "opencodeGo", "commandCode", "qoder", "qoderCn", "codingPlan", "agentPlan", "devin", "workbuddy", "workbuddyAi", "deepseek", "customCredits", "claudeVps"]
 
     static let displayNames: [String: String] = [
         "claude": "Claude",
+        "claudeVps": "Claude Code (VPS)",
         "codex": "Codex",
         "cursor": "Cursor",
         "gemini": "Gemini",
@@ -69,6 +70,7 @@ final class LimitsSettingsStore: ObservableObject {
 
     static let iconNames: [String: String] = [
         "claude": "ClaudeLogo",
+        "claudeVps": "ClaudeLogo",
         "codex": "CodexLogo",
         "cursor": "CursorLogo",
         "gemini": "GeminiLogo",

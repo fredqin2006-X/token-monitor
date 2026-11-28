@@ -340,6 +340,7 @@ export function LimitsPage() {
               ) : null}
               <UsageLimitsPanel
                 claude={usageLimits?.claude}
+                claudeVps={usageLimits?.claudeVps}
                 codex={usageLimits?.codex}
                 cursor={usageLimits?.cursor}
                 gemini={usageLimits?.gemini}

@@ -146,6 +146,7 @@ describe("useLimitsDisplayPrefs", () => {
         "agentPlan",
         "antigravity",
         "claude",
+        "claudeVps",
         "codex",
         "codingPlan",
         "commandCode",
