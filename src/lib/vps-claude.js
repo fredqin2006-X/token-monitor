@@ -1,10 +1,10 @@
 "use strict";
 
-// Passive read-only integration for Claude Code running on a remote VPS.
+// Read quota snapshots from Claude Code running on a remote VPS.
 //
 // Security and upstream-safety invariants:
-//   - Zero requests to Claude/Anthropic from or on the VPS: never run `claude`
-//     or any remote command (`exec_command`). All reads go through SFTP only.
+//   - Passive mode and transcript syncing only use SFTP. The opt-in active
+//     mode invokes Safe Code's quota-only helper on the VPS.
 //   - Credentials stay in a local 0600 file (`vps-claude.json`), are never
 //     passed on CLI arguments or environment variables (only stdin JSON to
 //     Python), and are redacted from any error string.
@@ -425,6 +425,7 @@ if __name__ == "__main__":
 `.trim();
 
 function clampPercent(value) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
   const num = Number(value);
   if (!Number.isFinite(num)) return null;
   return Math.max(0, Math.min(100, num));
@@ -762,7 +763,7 @@ function anyClaudeWindowResetElapsedSince(limits, sinceMs, nowMs) {
 function parsePrimaryClaudeCandidate(claudeJson) {
   const cached = claudeJson?.cachedUsageUtilization;
   const primaryAtMs = Number(cached?.fetchedAtMs);
-  if (!cached?.utilization || typeof cached.utilization !== "object" || !Number.isFinite(primaryAtMs) || primaryAtMs <= 0) {
+  if (!cached?.utilization || typeof cached.utilization !== "object" || primaryAtMs <= 0 || !Number.isFinite(new Date(primaryAtMs).getTime())) {
     return null;
   }
   const cachedAccount = typeof cached.accountUuid === "string" ? cached.accountUuid.trim() : null;
@@ -781,7 +782,7 @@ function parseWindowSnapshotCandidate(sample, primary, nowMs) {
     sample?.state !== "available"
     || !sample?.windows
     || typeof sample.windows !== "object"
-    || !Number.isFinite(atMs)
+    || !Number.isFinite(new Date(atMs).getTime())
   ) {
     return null;
   }
@@ -807,16 +808,21 @@ function normalizeVpsClaudeSnapshot({ claudeJson, snapshotJson, credentialsMeta,
   const primary = parsePrimaryClaudeCandidate(claudeJson);
 
   const active = parseWindowSnapshotCandidate(activeRefresh, primary, nowMs);
-  if (active) {
-    const useSyncedPrimary = Boolean(primary && primary.sampledAtMs >= active.sampledAtMs - ACTIVE_PRIMARY_SYNC_SLOP_MS);
-    const chosen = useSyncedPrimary ? primary : active;
+  if (active && nowMs - active.sampledAtMs <= STALE_SNAPSHOT_AGE_MS) {
+    // The CLI result wins when the on-disk percentages disagree. A matching
+    // snapshot can supply richer windows and reset metadata from the same query.
+    const useSyncedPrimary = primary
+      && Math.abs(primary.sampledAtMs - active.sampledAtMs) <= ACTIVE_PRIMARY_SYNC_SLOP_MS
+      && ["five_hour", "seven_day"].every((key) =>
+        !active.mapped[key] || primary.mapped[key]?.utilization === active.mapped[key].utilization)
+      && !anyClaudeWindowResetElapsed(primary.mapped, Math.max(nowMs, active.sampledAtMs));
     return {
       configured: true,
       error: null,
       plan_type: planType,
-      ...chosen.mapped,
+      ...(useSyncedPrimary ? primary.mapped : active.mapped),
       cached: false,
-      cached_at: new Date(chosen.sampledAtMs).toISOString(),
+      cached_at: new Date(active.sampledAtMs).toISOString(),
       stale: false,
       source: "vps-usage-cli",
     };
@@ -902,12 +908,9 @@ function errorCooldownMsForReason(reason) {
 
 async function fetchVpsClaudeLimitsUncached({
   config,
-  home,
-  trackerDir,
   commandRunner,
   nowMs,
   providerTimeoutMs,
-  forceRefresh,
   signal,
   cacheState,
 }) {
@@ -940,7 +943,7 @@ async function fetchVpsClaudeLimitsUncached({
         commandRunner,
       });
 
-      const activeNormalized = helperRes?.activeRefresh?.state === "available"
+      const activeNormalized = helperRes?.activeRefreshExitCode === 0 && helperRes?.activeRefresh?.state === "available"
         ? normalizeVpsClaudeSnapshot({
             claudeJson: helperRes?.claudeJson,
             snapshotJson: helperRes?.snapshotJson,
@@ -950,7 +953,7 @@ async function fetchVpsClaudeLimitsUncached({
           })
         : null;
 
-      if (activeNormalized) {
+      if (activeNormalized?.source === "vps-usage-cli") {
         writeCacheJsonAtomic(cachePath, {
           host: config.host,
           fetched_at_ms: nowMs,
@@ -973,7 +976,8 @@ async function fetchVpsClaudeLimitsUncached({
         nowMs,
       });
       const cachedRow = passiveFallback
-        ? { ...passiveFallback, cached: true, stale: true }
+        && (!fallback || parseTimeMs(passiveFallback.cached_at) >= parseTimeMs(fallback.cached_at))
+        ? { ...passiveFallback, stale: true }
         : fallback;
 
       writeCacheJsonAtomic(cachePath, {
@@ -1087,12 +1091,9 @@ async function fetchVpsClaudeLimits({
 
   const promise = fetchVpsClaudeLimitsUncached({
     config,
-    home,
-    trackerDir,
     commandRunner,
     nowMs,
     providerTimeoutMs,
-    forceRefresh,
     signal,
     cacheState,
   }).finally(() => {

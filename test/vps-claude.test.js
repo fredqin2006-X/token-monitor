@@ -12,6 +12,7 @@ const {
   PYTHON_SFTP_HELPER,
   VPS_CLAUDE_CONFIG_FILE,
   fetchVpsClaudeLimits,
+  normalizeVpsClaudeSnapshot,
   readVpsClaudeConfig,
   shortenRemoteProjectDir,
   syncVpsClaudeTranscripts,
@@ -531,9 +532,11 @@ describe("vps-claude passive quota & transcript mirror", () => {
       const futureSevenReset = new Date(nowMs + 3 * 86400_000).toISOString();
 
       let activeFivePct = 21;
+      let activeSevenPct = 25;
       let primaryResetsAt = futureFiveReset;
       let primaryFetchedAt = nowMs - 3_600_000;
       let activeState = "available";
+      let activeExitCode = 0;
       let shouldThrow = false;
 
       const runner = (_cmd, args, opts) => {
@@ -554,13 +557,14 @@ describe("vps-claude passive quota & transcript mirror", () => {
           status: 0,
           stdout: JSON.stringify({
             ok: true,
+            activeRefreshExitCode: activeExitCode,
             activeRefresh: activeState === "available"
               ? {
                   state: "available",
                   sampled_at: Math.floor(nowMs / 1000),
                   windows: {
                     five_hour: { used: activeFivePct },
-                    seven_day: { used: 25 },
+                    seven_day: { used: activeSevenPct },
                   },
                 }
               : {
@@ -576,6 +580,7 @@ describe("vps-claude passive quota & transcript mirror", () => {
                 utilization: {
                   five_hour: { utilization: 17, resets_at: primaryResetsAt },
                   seven_day: { utilization: 24, resets_at: futureSevenReset },
+                  seven_day_opus: { utilization: 6, resets_at: futureSevenReset },
                 },
               },
             },
@@ -623,11 +628,11 @@ describe("vps-claude passive quota & transcript mirror", () => {
       assert.equal(autoRefreshed.five_hour.utilization, 0);
       assert.equal(autoRefreshed.five_hour.resets_at, null);
 
-      // 4. forceRefresh bypasses cooldown immediately and prefers fresh .claude.json when synced.
+      // 4. Force refresh bypasses cooldown, and conflicting disk values cannot replace live ones.
       nowMs += 10_000;
       primaryFetchedAt = nowMs - 2_000;
       primaryResetsAt = new Date(nowMs + 4 * 3600_000).toISOString();
-      const forcedSynced = await fetchVpsClaudeLimits({
+      const forcedLive = await fetchVpsClaudeLimits({
         home: tmp,
         env: {},
         commandRunner: runner,
@@ -635,8 +640,25 @@ describe("vps-claude passive quota & transcript mirror", () => {
         forceRefresh: true,
       });
       assert.equal(calls, 3);
+      assert.equal(forcedLive.five_hour.utilization, 0);
+      assert.equal(forcedLive.seven_day.utilization, 25);
+      assert.equal(forcedLive.cached_at, new Date(nowMs).toISOString());
+      assert.equal(forcedLive.seven_day_opus, null);
+
+      // A matching, contemporaneous disk snapshot still supplies additional windows.
+      activeFivePct = 17;
+      activeSevenPct = 24;
+      const forcedSynced = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs,
+        forceRefresh: true,
+      });
+      assert.equal(calls, 4);
       assert.equal(forcedSynced.five_hour.utilization, 17);
       assert.equal(forcedSynced.five_hour.resets_at, primaryResetsAt);
+      assert.equal(forcedSynced.seven_day_opus.utilization, 6);
       assert.equal(forcedSynced.source, "vps-usage-cli");
 
       // 5. Window reset crossing while inside cooldown triggers auto-refresh on !forceRefresh.
@@ -654,7 +676,7 @@ describe("vps-claude passive quota & transcript mirror", () => {
         commandRunner: runner,
         nowMs,
       });
-      assert.equal(calls, 4);
+      assert.equal(calls, 5);
       assert.equal(rolledOver.five_hour.utilization, 3);
 
       // 6. Active failure sets error backoff cooldown & falls back cleanly without losing cached bars.
@@ -666,10 +688,12 @@ describe("vps-claude passive quota & transcript mirror", () => {
         commandRunner: runner,
         nowMs,
       });
-      assert.equal(calls, 5);
+      assert.equal(calls, 6);
       assert.equal(unavailableFallback.error, null);
       assert.equal(unavailableFallback.cached, true);
       assert.equal(unavailableFallback.stale, true);
+      assert.equal(unavailableFallback.five_hour.utilization, 3);
+      assert.equal(unavailableFallback.cached_at, rolledOver.cached_at);
 
       // Inside 429 error backoff, SSH is skipped; forceRefresh still retries and SSH error redacts secret cleanly.
       await fetchVpsClaudeLimits({
@@ -678,7 +702,22 @@ describe("vps-claude passive quota & transcript mirror", () => {
         commandRunner: runner,
         nowMs: nowMs + 60_000,
       });
-      assert.equal(calls, 5);
+      assert.equal(calls, 6);
+
+      // A process that printed a usage row but exited unsuccessfully cannot mark it live.
+      activeState = "available";
+      activeExitCode = 1;
+      activeFivePct = 88;
+      const unsuccessfulProbe = await fetchVpsClaudeLimits({
+        home: tmp,
+        env: {},
+        commandRunner: runner,
+        nowMs: nowMs + 60_000,
+        forceRefresh: true,
+      });
+      assert.equal(calls, 7);
+      assert.equal(unsuccessfulProbe.five_hour.utilization, 3);
+      assert.equal(unsuccessfulProbe.stale, true);
 
       shouldThrow = true;
       const thrownFallback = await fetchVpsClaudeLimits({
@@ -688,12 +727,30 @@ describe("vps-claude passive quota & transcript mirror", () => {
         nowMs: nowMs + 60_000,
         forceRefresh: true,
       });
-      assert.equal(calls, 6);
+      assert.equal(calls, 8);
       assert.equal(thrownFallback.error, null);
       assert.equal(thrownFallback.cached, true);
       assert.equal(thrownFallback.stale, true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("does not turn missing or expired active samples into live zero usage", () => {
+    const nowMs = Date.parse("2026-11-28T14:00:00.000Z");
+    const activeRefresh = {
+      state: "available",
+      sampled_at: nowMs / 1000,
+      windows: { five_hour: { used: null }, seven_day: { used: 0 } },
+    };
+
+    const live = normalizeVpsClaudeSnapshot({ activeRefresh, nowMs });
+    assert.equal(live.five_hour, null);
+    assert.equal(live.seven_day.utilization, 0);
+
+    assert.equal(normalizeVpsClaudeSnapshot({
+      activeRefresh,
+      nowMs: nowMs + 11 * 60_000,
+    }), null);
   });
 });
