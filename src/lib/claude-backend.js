@@ -277,6 +277,8 @@ function mergeBackendUsage(target, delta) {
 // sets ANTHROPIC_BASE_URL (and for subagent transcripts, which get no hooks), so
 // treating it as unpriced turned all new default-setup Claude usage into $0.
 function hasUnknownBackendCost(row) {
+  // Known Safe Code subscription aliases use the configured model list-price estimate.
+  if (/^safecode-cloudcli-(?:opus|sonnet|context-1m\/sonnet)$/i.test(row?.model || "")) return false;
   return row?.source === "claude" && row.backend_usage?.some((p) => p.backend === "custom" && p.total_tokens > 0);
 }
 function readCustomBackend({ home, env = process.env }) {

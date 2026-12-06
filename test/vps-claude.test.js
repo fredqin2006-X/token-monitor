@@ -821,4 +821,62 @@ describe("vps-claude passive quota & transcript mirror", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("mirrors only Safe Code model usage over OpenSSH and keeps the file identity on append", async () => {
+    const tmp = makeTempHome();
+    try {
+      const remoteHome = path.join(tmp, "remote");
+      const projectDir = path.join(remoteHome, ".claude", "projects",
+        "-home-test--config-safe-code-cloudcli-projects-demo");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const transcript = path.join(projectDir, "demo.jsonl");
+      const line = {
+        timestamp: "2026-12-06T08:00:00.000Z",
+        message: {
+          id: "msg_one", model: "claude-opus-5-5", content: "private",
+          usage: { input_tokens: 10, output_tokens: 4, output_tokens_details: { thinking_tokens: 2, text: "private" } },
+        },
+      };
+      fs.writeFileSync(transcript, JSON.stringify(line) + "\n");
+      const wrapper = path.resolve(__dirname, "../scripts/vps-claude-quota.py");
+      const py = cp.spawnSync("python", ["-B", "-c",
+        "import json, pathlib, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])['export_model_usage'](pathlib.Path(sys.argv[2]))))",
+        wrapper, remoteHome], { encoding: "utf8" });
+      if (!py.error) {
+        assert.equal(py.status, 0, py.stderr);
+        assert.doesNotMatch(py.stdout, /private|content/);
+        assert.deepEqual(Object.values(JSON.parse(py.stdout).files).flat(), [{
+          timestamp: line.timestamp,
+          message: {
+            id: "msg_one", model: "claude-opus-5-5",
+            usage: { input_tokens: 10, output_tokens: 4, output_tokens_details: { thinking_tokens: 2 } },
+          },
+        }]);
+      }
+
+      writeVpsConfig(tmp, { sshUsage: {
+        host: "192.0.2.20", username: "usage", identityFile: "id", syncModelUsage: true,
+      } });
+      const rows = [{ timestamp: line.timestamp, message: { model: line.message.model, usage: { input_tokens: 10 } } }];
+      const id = "a".repeat(64);
+      const commandRunner = (command, args) => {
+        assert.equal(command, "ssh");
+        assert.equal(args.at(-1), "tokentracker-claude-model-usage");
+        return { status: 0, stdout: JSON.stringify({ files: { [id]: rows } }) };
+      };
+      const options = { home: tmp, env: {}, commandRunner, force: true };
+      const first = await syncVpsClaudeTranscripts(options);
+      assert.equal(first.downloaded, 1);
+      const projects = path.join(first.mirrorRoot, "projects");
+      const mirror = path.join(projects, fs.readdirSync(projects)[0], id + ".jsonl");
+      const inode = fs.statSync(mirror).ino;
+      rows.push({ ...rows[0], timestamp: "2026-12-06T08:01:00.000Z" });
+      assert.equal((await syncVpsClaudeTranscripts(options)).downloaded, 1);
+      assert.equal(fs.statSync(mirror).ino, inode);
+      assert.equal(fs.readFileSync(mirror, "utf8"), rows.map((row) => JSON.stringify(row) + "\n").join(""));
+      assert.equal((await syncVpsClaudeTranscripts(options)).unchanged, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -521,6 +521,7 @@ function readOpenSshUsageConfig(raw, baseDir, knownHostsPath) {
     username,
     identityFile: path.resolve(baseDir, identityFile),
     knownHostsPath: path.resolve(baseDir, knownHosts),
+    syncModelUsage: raw.syncModelUsage === true,
   };
 }
 
@@ -586,7 +587,7 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
     password,
     remoteHome: normalizeRemoteHome(parsed.remoteHome),
     mirrorDir,
-    syncTranscripts: legacyConfigured && parsed.syncTranscripts !== false,
+    syncTranscripts: Boolean(legacyConfigured || sshUsage?.syncModelUsage) && parsed.syncTranscripts !== false,
     syncIntervalMs,
     knownHostsPath,
     pythonPath,
@@ -737,7 +738,9 @@ async function runPythonHelper({ script, payload, pythonPath, timeoutMs, signal,
   }
 }
 
-async function runOpenSshUsage({ config, timeoutMs, connectTimeoutSec, signal, commandRunner }) {
+async function runOpenSshUsage({
+  config, timeoutMs, connectTimeoutSec, signal, commandRunner, modelUsage = false,
+}) {
   const knownHostsPath = (process.platform === "win32"
     ? config.knownHostsPath.replaceAll("\\", "/")
     : config.knownHostsPath).replaceAll("%", "%%");
@@ -753,7 +756,7 @@ async function runOpenSshUsage({ config, timeoutMs, connectTimeoutSec, signal, c
     "-i", config.identityFile,
     "-p", String(config.port),
     "-l", config.username,
-    "--", config.host, "tokentracker-claude-usage",
+    "--", config.host, modelUsage ? "tokentracker-claude-model-usage" : "tokentracker-claude-usage",
   ];
   const res = typeof commandRunner === "function"
     ? await commandRunner("ssh", args, { encoding: "utf8", timeout: timeoutMs, signal })
@@ -1208,7 +1211,10 @@ async function syncVpsClaudeTranscripts({
   fssync.mkdirSync(mirrorProjectsDir, { recursive: true });
 
   const statePath = path.join(resolveVpsTrackerDir({ trackerDir, home }), VPS_CLAUDE_MIRROR_STATE_FILE);
-  const prevState = readCacheJson(statePath) || {};
+  const sshUsage = config.sshUsage?.syncModelUsage ? config.sshUsage : null;
+  const mirrorIdentity = sshUsage ? `ssh://${sshUsage.username}@${sshUsage.host}:${sshUsage.port}` : config.host;
+  const savedState = readCacheJson(statePath);
+  const prevState = savedState?.host === mirrorIdentity ? savedState : {};
   const existingFiles = prevState.files && typeof prevState.files === "object" && !Array.isArray(prevState.files)
     ? prevState.files
     : {};
@@ -1223,26 +1229,58 @@ async function syncVpsClaudeTranscripts({
   const connectTimeoutSec = Math.min(10, Math.max(2, (helperTimeoutMs / 1000) * 0.4));
 
   try {
-    const helperRes = await runPythonHelper({
-      script: PYTHON_SFTP_HELPER,
-      payload: {
-        action: "sync_transcripts",
-        host: config.host,
-        port: config.port,
-        username: config.username,
-        password: config.password,
-        remoteHome: config.remoteHome,
-        knownHostsPath: config.knownHostsPath,
-        mirrorProjectsDir,
-        existingFiles,
-        connectTimeoutSec,
-        softBudgetSec,
-      },
-      pythonPath: config.pythonPath,
-      timeoutMs: helperTimeoutMs,
-      signal,
-      commandRunner,
-    });
+    let helperRes;
+    if (sshUsage) {
+      const result = await runOpenSshUsage({
+        config: sshUsage, timeoutMs: helperTimeoutMs, connectTimeoutSec, signal, commandRunner, modelUsage: true,
+      });
+      if (!result?.files || typeof result.files !== "object" || Array.isArray(result.files)) {
+        throw new Error("Invalid Safe Code model usage export.");
+      }
+      const files = Object.entries(result.files);
+      const hostHash = crypto.createHash("sha256").update(mirrorIdentity).digest("hex").slice(0, 12);
+      const usageDir = path.join(mirrorProjectsDir, `safecode-ssh-${hostHash}`);
+      fssync.mkdirSync(usageDir, { recursive: true });
+      let downloaded = 0;
+      for (const [id, rows] of files) {
+        if (!/^[a-f0-9]{64}$/.test(id) || !Array.isArray(rows)) throw new Error("Invalid Safe Code model usage export.");
+        const file = path.join(usageDir, `${id}.jsonl`);
+        const body = rows.map((row) => JSON.stringify(row) + "\n").join("");
+        const previous = await fssync.promises.readFile(file, "utf8").catch((err) => {
+          if (err.code === "ENOENT") return "";
+          throw err;
+        });
+        if (previous === body) continue;
+        if (previous && body.startsWith(previous)) {
+          await fssync.promises.appendFile(file, body.slice(previous.length), { mode: 0o600 });
+        } else if (body) {
+          await writeFileAtomic(file, body, { mode: 0o600 });
+        }
+        downloaded++;
+      }
+      helperRes = { scanned: files.length, downloaded, unchanged: files.length - downloaded };
+    } else {
+      helperRes = await runPythonHelper({
+        script: PYTHON_SFTP_HELPER,
+        payload: {
+          action: "sync_transcripts",
+          host: config.host,
+          port: config.port,
+          username: config.username,
+          password: config.password,
+          remoteHome: config.remoteHome,
+          knownHostsPath: config.knownHostsPath,
+          mirrorProjectsDir,
+          existingFiles,
+          connectTimeoutSec,
+          softBudgetSec,
+        },
+        pythonPath: config.pythonPath,
+        timeoutMs: helperTimeoutMs,
+        signal,
+        commandRunner,
+      });
+    }
 
     const mergedFiles = {
       ...existingFiles,
@@ -1252,7 +1290,7 @@ async function syncVpsClaudeTranscripts({
     await writeFileAtomic(
       statePath,
       `${JSON.stringify({
-        host: config.host,
+        host: mirrorIdentity,
         lastSyncAtMs: nowMs,
         lastSuccessAtMs: isPartial ? (prevState.lastSuccessAtMs || nowMs) : nowMs,
         lastError: null,
@@ -1278,7 +1316,7 @@ async function syncVpsClaudeTranscripts({
       await writeFileAtomic(
         statePath,
         `${JSON.stringify({
-          host: config.host,
+          host: mirrorIdentity,
           lastSyncAtMs: nowMs,
           lastSuccessAtMs: prevState.lastSuccessAtMs || null,
           lastError: safeError,

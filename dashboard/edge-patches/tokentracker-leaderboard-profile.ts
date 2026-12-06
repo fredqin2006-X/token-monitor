@@ -489,6 +489,9 @@ function getModelPricing(model: string, source = "") {
   const exact = MODEL_PRICING[model];
   if (exact) return exact;
   const lower = model.toLowerCase();
+  if (lower === "group/sol-full-use" || lower === "group/6.2sol-full-use") return MODEL_PRICING["gpt-6.2-sol"];
+  if (lower === "safecode-cloudcli-opus") return MODEL_PRICING["claude-opus-5-5"];
+  if (lower === "safecode-cloudcli-sonnet" || lower === "safecode-cloudcli-context-1m/sonnet") return MODEL_PRICING["claude-sonnet-5-5"];
   // Unknown delivery SKUs must not inherit a standard synchronous rate.
   // An explicitly curated exact Batch/Flex key above remains authoritative.
   if (/(?:^|[-/:_\s.(])(?:batch|flex)(?:$|[-/:_\s.)])/.test(lower)) return ZERO_PRICING;

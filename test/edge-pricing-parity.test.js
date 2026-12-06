@@ -84,6 +84,26 @@ test("MODEL_PRICING + getModelPricing are byte-identical across all 5 edge files
   }
 });
 
+test("personal Sol groups and Safe Code aliases inherit the intended local and edge list rates", () => {
+  const { getModelPricing, getModelPricingInfo, computeRowCost } = require("../src/lib/pricing");
+  const { code } = transformSync(extractBlock(CANONICAL), { loader: "ts", target: "es2020" });
+  const edgePricing = vm.runInNewContext(`${code}\ngetModelPricing;`);
+  for (const [model, canonical, source] of [
+    ["group/sol-full-use", "gpt-6.2-sol", "codex"],
+    ["group/6.2sol-full-use", "gpt-6.2-sol", "codex"],
+    ["safecode-cloudcli-opus", "claude-opus-5-5", "claude"],
+    ["safecode-cloudcli-sonnet", "claude-sonnet-5-5", "claude"],
+    ["safecode-cloudcli-context-1m/sonnet", "claude-sonnet-5-5", "claude"],
+  ]) {
+    assert.deepEqual(getModelPricing(model, { source }), getModelPricing(canonical, { source }));
+    assert.deepEqual(edgePricing(model, source), edgePricing(canonical, source));
+    const row = { model, source, input_tokens: 100, output_tokens: 200, total_tokens: 300,
+      backend_usage: source === "claude" ? [{ backend: "custom", total_tokens: 300 }] : [] };
+    assert.equal(getModelPricingInfo(model, row).status, "priced");
+    assert.equal(computeRowCost(row), computeRowCost({ ...row, model: canonical, backend_usage: [] }));
+  }
+});
+
 test("Qwen3.8 Flash local and all cloud paths share full cache pricing (#715)", () => {
   const { getModelPricing: localPricing, computeRowCost } = require("../src/lib/pricing");
   const expected = { input: 0.15, output: 0.47, cache_read: 0.016, cache_write: 0.2 };

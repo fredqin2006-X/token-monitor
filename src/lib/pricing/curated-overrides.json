@@ -1012,7 +1012,12 @@
     }
   },
   "alias": {
-    "auto": "composer-1"
+    "auto": "composer-1",
+    "group/sol-full-use": "gpt-6.2-sol",
+    "group/6.2sol-full-use": "gpt-6.2-sol",
+    "safecode-cloudcli-opus": "claude-opus-5-5",
+    "safecode-cloudcli-sonnet": "claude-sonnet-5-5",
+    "safecode-cloudcli-context-1m/sonnet": "claude-sonnet-5-5"
   },
   "source_exact": {
     "acode": {

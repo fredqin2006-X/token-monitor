@@ -535,11 +535,12 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
   }
 
   // 3. CURATED alias (literal mapping like "auto" -> "composer-1")
-  if (curated.alias && curated.alias[lookupModel] && curated.exact[curated.alias[lookupModel]]) {
+  const alias = curated.alias?.[rawLower.trim()] || curated.alias?.[lookupModel];
+  if (alias && curated.exact[alias]) {
     return {
       hit: true,
       source: "curated:alias",
-      value: curated.exact[curated.alias[lookupModel]],
+      value: curated.exact[alias],
     };
   }
 

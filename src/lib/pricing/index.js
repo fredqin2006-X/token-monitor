@@ -333,7 +333,8 @@ function rowSubsetContext(row, reasoningIncludedInOutput) {
     Math.max(0, Number(value) || 0),
     Math.max(0, Number(total) || 0),
   );
-  const model = String(row?.model || "").toLowerCase();
+  const rawModel = String(row?.model || "").toLowerCase().trim();
+  const model = Object.hasOwn(curatedOverrides.alias, rawModel) ? curatedOverrides.alias[rawModel] : rawModel;
   const usesOpenAILongContextTier =
     model === "gpt-5.6" || model.includes("gpt-5.6-sol") || model.includes("gpt-6-astra") ||
     model.includes("gpt-6-sol") || model.includes("gpt-6.1-sol") ||
