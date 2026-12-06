@@ -1015,6 +1015,11 @@
     "auto": "composer-1",
     "group/sol-full-use": "gpt-6.2-sol",
     "group/6.2sol-full-use": "gpt-6.2-sol",
+    "group/astra-full-use": "gpt-6.2-astra",
+    "group/6.1-sol-daily-use": "gpt-6.1-sol",
+    "group/astra-fastest-use": "gpt-6-astra",
+    "group/astra\u731b\u731b\u8e6c": "gpt-6-astra",
+    "chatgpt/gpt-6-luna": "gpt-6-luna",
     "safecode-cloudcli-opus": "claude-opus-5-5",
     "safecode-cloudcli-sonnet": "claude-sonnet-5-5",
     "safecode-cloudcli-context-1m/sonnet": "claude-sonnet-5-5"

@@ -518,6 +518,10 @@ function getModelPricing(model: string, source = "") {
   if (exact) return exact;
   const lower = model.toLowerCase();
   if (lower === "group/sol-full-use" || lower === "group/6.2sol-full-use") return MODEL_PRICING["gpt-6.2-sol"];
+  if (lower === "group/astra-full-use") return MODEL_PRICING["gpt-6.2-astra"];
+  if (lower === "group/6.1-sol-daily-use") return MODEL_PRICING["gpt-6.1-sol"];
+  if (lower === "group/astra-fastest-use" || lower === "group/astra\u731b\u731b\u8e6c") return MODEL_PRICING["gpt-6-astra"];
+  if (lower === "chatgpt/gpt-6-luna") return MODEL_PRICING["gpt-6-luna"];
   if (lower === "safecode-cloudcli-opus") return MODEL_PRICING["claude-opus-5-5"];
   if (lower === "safecode-cloudcli-sonnet" || lower === "safecode-cloudcli-context-1m/sonnet") return MODEL_PRICING["claude-sonnet-5-5"];
   // Unknown delivery SKUs must not inherit a standard synchronous rate.

@@ -84,13 +84,18 @@ test("MODEL_PRICING + getModelPricing are byte-identical across all 5 edge files
   }
 });
 
-test("personal Sol groups and Safe Code aliases inherit the intended local and edge list rates", () => {
+test("GPT route aliases and Safe Code aliases inherit the intended local and edge list rates", () => {
   const { getModelPricing, getModelPricingInfo, computeRowCost } = require("../src/lib/pricing");
   const { code } = transformSync(extractBlock(CANONICAL), { loader: "ts", target: "es2020" });
   const edgePricing = vm.runInNewContext(`${code}\ngetModelPricing;`);
   for (const [model, canonical, source] of [
     ["group/sol-full-use", "gpt-6.2-sol", "codex"],
     ["group/6.2sol-full-use", "gpt-6.2-sol", "codex"],
+    ["group/astra-full-use", "gpt-6.2-astra", "codex"],
+    ["group/6.1-sol-daily-use", "gpt-6.1-sol", "codex"],
+    ["group/astra-fastest-use", "gpt-6-astra", "codex"],
+    ["group/astra\u731b\u731b\u8e6c", "gpt-6-astra", "codex"],
+    ["chatgpt/gpt-6-luna", "gpt-6-luna", "codex"],
     ["safecode-cloudcli-opus", "claude-opus-5-5", "claude"],
     ["safecode-cloudcli-sonnet", "claude-sonnet-5-5", "claude"],
     ["safecode-cloudcli-context-1m/sonnet", "claude-sonnet-5-5", "claude"],
