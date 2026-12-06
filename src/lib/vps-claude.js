@@ -3,8 +3,8 @@
 // Read quota snapshots from Claude Code running on a remote VPS.
 //
 // Security and upstream-safety invariants:
-//   - Passive mode and transcript syncing only use SFTP. The opt-in active
-//     mode invokes Safe Code's quota-only helper on the VPS.
+//   - Passive mode and transcript syncing only use SFTP. Active refreshes
+//     invoke Safe Code's quota-only helper on the VPS.
 //   - Credentials stay in a local 0600 file (`vps-claude.json`), are never
 //     passed on CLI arguments or environment variables (only stdin JSON to
 //     Python), and are redacted from any error string.
@@ -34,6 +34,7 @@ const DEFAULT_ERROR_COOLDOWN_MS = 3 * 60 * 1000;
 const RATE_LIMIT_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
 const DEFAULT_REFRESH_SCRIPT_PATH = "/opt/safe-code/desktop-api/claude_usage.py";
 const DEFAULT_REFRESH_USER = "workspace";
+const OPENSSH_USAGE_MODE = "openssh-usage";
 const DEFAULT_LIMITS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_SNAPSHOT_AGE_MS = 10 * 60 * 1000;
 const ACTIVE_PRIMARY_SYNC_SLOP_MS = 15_000;
@@ -503,6 +504,26 @@ function normalizeRemoteHome(value) {
   return trimmed || "/";
 }
 
+function readOpenSshUsageConfig(raw, baseDir, knownHostsPath) {
+  const host = typeof raw?.host === "string" ? raw.host.trim() : "";
+  const username = typeof raw?.username === "string" ? raw.username.trim() : "";
+  const identityFile = typeof raw?.identityFile === "string" ? raw.identityFile.trim() : "";
+  const knownHosts = typeof raw?.knownHostsPath === "string" ? raw.knownHostsPath.trim() : knownHostsPath;
+  const port = Number(raw?.port ?? 22);
+  if (!/^[a-z0-9][a-z0-9.-]*$/i.test(host) || !/^[a-z_][a-z0-9_-]*$/.test(username)
+      || !identityFile || !knownHosts || /["\r\n]/.test(knownHosts)
+      || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  return {
+    host,
+    port,
+    username,
+    identityFile: path.resolve(baseDir, identityFile),
+    knownHostsPath: path.resolve(baseDir, knownHosts),
+  };
+}
+
 function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
   const configPath = resolveVpsClaudeConfigPath({ trackerDir, home, env });
   let parsed;
@@ -517,7 +538,7 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
   const host = typeof parsed.host === "string" ? parsed.host.trim() : "";
   const username = typeof parsed.username === "string" ? parsed.username.trim() : "";
   const password = typeof parsed.password === "string" ? parsed.password : "";
-  if (!host || !username || !password) return null;
+  const legacyConfigured = Boolean(host && username && password);
 
   const parsedPort = Number(parsed.port);
   const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 22;
@@ -533,6 +554,9 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
   const knownHostsPath = typeof parsed.knownHostsPath === "string" && parsed.knownHostsPath.trim()
     ? parsed.knownHostsPath.trim()
     : path.join(home || os.homedir(), ".ssh", "known_hosts");
+  const sshUsage = readOpenSshUsageConfig(parsed.sshUsage, path.dirname(configPath), knownHostsPath);
+  const sshUsageInvalid = Object.hasOwn(parsed, "sshUsage") && !sshUsage;
+  if (!legacyConfigured && !sshUsage && !sshUsageInvalid) return null;
   const envPython = effectiveEnv && typeof effectiveEnv.TOKENTRACKER_PYTHON === "string"
     ? effectiveEnv.TOKENTRACKER_PYTHON.trim()
     : "";
@@ -562,7 +586,7 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
     password,
     remoteHome: normalizeRemoteHome(parsed.remoteHome),
     mirrorDir,
-    syncTranscripts: parsed.syncTranscripts !== false,
+    syncTranscripts: legacyConfigured && parsed.syncTranscripts !== false,
     syncIntervalMs,
     knownHostsPath,
     pythonPath,
@@ -570,6 +594,8 @@ function readVpsClaudeConfig({ trackerDir, home, env } = {}) {
     refreshCooldownMs,
     refreshScriptPath,
     refreshUser,
+    sshUsage,
+    sshUsageInvalid,
     label: typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : null,
   };
 }
@@ -587,7 +613,7 @@ function shortenRemoteProjectDir(remoteDirName) {
   return `vps-${slug || "project"}-${hash12}`;
 }
 
-function spawnPythonOnce({ command, args, input, timeoutMs, signal }) {
+function spawnHelperOnce({ command, args, input, timeoutMs, signal }) {
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
@@ -681,7 +707,7 @@ async function runPythonHelper({ script, payload, pythonPath, timeoutMs, signal,
       signal,
     }));
   } else {
-    res = await spawnPythonOnce({
+    res = await spawnHelperOnce({
       command: pythonPath,
       args: ["-c", script],
       input: serializedInput,
@@ -689,7 +715,7 @@ async function runPythonHelper({ script, payload, pythonPath, timeoutMs, signal,
       signal,
     });
     if (res?.error?.code === "ENOENT" && pythonPath === "python") {
-      res = await spawnPythonOnce({
+      res = await spawnHelperOnce({
         command: "py",
         args: ["-3", "-c", script],
         input: serializedInput,
@@ -708,6 +734,40 @@ async function runPythonHelper({ script, payload, pythonPath, timeoutMs, signal,
     return JSON.parse(res.stdout || "{}");
   } catch (err) {
     throw new Error(`Invalid JSON from VPS SSH helper: ${sanitizeSecretText(err?.message, payload?.password)}`);
+  }
+}
+
+async function runOpenSshUsage({ config, timeoutMs, connectTimeoutSec, signal, commandRunner }) {
+  const knownHostsPath = (process.platform === "win32"
+    ? config.knownHostsPath.replaceAll("\\", "/")
+    : config.knownHostsPath).replaceAll("%", "%%");
+  const args = [
+    "-F", "none", "-T",
+    "-o", "BatchMode=yes",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "IdentityAgent=none",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "GlobalKnownHostsFile=none",
+    "-o", `UserKnownHostsFile="${knownHostsPath}"`,
+    "-o", `ConnectTimeout=${Math.ceil(connectTimeoutSec)}`,
+    "-i", config.identityFile,
+    "-p", String(config.port),
+    "-l", config.username,
+    "--", config.host, "tokentracker-claude-usage",
+  ];
+  const res = typeof commandRunner === "function"
+    ? await commandRunner("ssh", args, { encoding: "utf8", timeout: timeoutMs, signal })
+    : await spawnHelperOnce({ command: "ssh", args, timeoutMs, signal });
+  if (res?.error?.code === "ENOENT") throw new Error("OpenSSH client (ssh) was not found.");
+  if (res?.timedOut) throw new Error("VPS Claude quota SSH command timed out.");
+  if (res?.error || res?.status !== 0) {
+    const detail = res?.stderr?.trim();
+    throw new Error(detail || res?.error?.message || `VPS Claude quota SSH exited with status ${res?.status}.`);
+  }
+  try {
+    return JSON.parse(res.stdout);
+  } catch {
+    throw new Error("Invalid quota response from VPS OpenSSH command.");
   }
 }
 
@@ -862,13 +922,16 @@ function readLocalVpsLimitsCache({ trackerDir, home, host, refreshCooldownMs = D
   const fetchedAtMs = Number(raw.fetched_at_ms);
   const refreshedAtMs = Number.isFinite(Number(raw.refreshed_at_ms)) ? Number(raw.refreshed_at_ms) : 0;
   const errorCooldownUntilMs = Number.isFinite(Number(raw.error_cooldown_until_ms)) ? Number(raw.error_cooldown_until_ms) : 0;
+  const errorCache = errorCooldownUntilMs > nowMs && typeof raw.refresh_error === "string"
+    ? { configured: true, error: raw.refresh_error }
+    : null;
   const snapshot = raw.snapshot;
   if (!snapshot || typeof snapshot !== "object" || !hasAnyClaudeWindow(snapshot)) {
-    return { fresh: null, fallback: null, activeCache: null, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
+    return { fresh: null, fallback: null, activeCache: errorCache, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
   }
   const cachedAtMs = parseTimeMs(snapshot.cached_at) ?? fetchedAtMs;
   if (!Number.isFinite(cachedAtMs) || nowMs - cachedAtMs > DEFAULT_LIMITS_CACHE_MAX_AGE_MS) {
-    return { fresh: null, fallback: null, activeCache: null, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
+    return { fresh: null, fallback: null, activeCache: errorCache, raw, errorCooldownUntilMs, refreshedAtMs, cachePath };
   }
 
   const windowElapsed = anyClaudeWindowResetElapsed(snapshot, nowMs);
@@ -908,6 +971,7 @@ function errorCooldownMsForReason(reason) {
 
 async function fetchVpsClaudeLimitsUncached({
   config,
+  cacheHost,
   commandRunner,
   nowMs,
   providerTimeoutMs,
@@ -920,28 +984,30 @@ async function fetchVpsClaudeLimitsUncached({
     : 20_500;
   const connectTimeoutSec = Math.min(8, Math.max(2, (helperTimeoutMs / 1000) * 0.4));
 
-  if (config.refreshMode === "safe-code-usage") {
+  if (config.refreshMode === "safe-code-usage" || config.refreshMode === OPENSSH_USAGE_MODE) {
     const refreshTimeoutSec = Math.max(6, Math.min(18, (helperTimeoutMs / 1000) - 2.5));
     try {
-      const helperRes = await runPythonHelper({
-        script: PYTHON_SAFE_CODE_REFRESH_HELPER,
-        payload: {
-          host: config.host,
-          port: config.port,
-          username: config.username,
-          password: config.password,
-          remoteHome: config.remoteHome,
-          knownHostsPath: config.knownHostsPath,
-          refreshUser: config.refreshUser,
-          refreshScriptPath: config.refreshScriptPath,
-          connectTimeoutSec,
-          refreshTimeoutSec,
-        },
-        pythonPath: config.pythonPath,
-        timeoutMs: helperTimeoutMs,
-        signal,
-        commandRunner,
-      });
+      const helperRes = config.refreshMode === OPENSSH_USAGE_MODE
+        ? await runOpenSshUsage({ config, timeoutMs: helperTimeoutMs, connectTimeoutSec, signal, commandRunner })
+        : await runPythonHelper({
+            script: PYTHON_SAFE_CODE_REFRESH_HELPER,
+            payload: {
+              host: config.host,
+              port: config.port,
+              username: config.username,
+              password: config.password,
+              remoteHome: config.remoteHome,
+              knownHostsPath: config.knownHostsPath,
+              refreshUser: config.refreshUser,
+              refreshScriptPath: config.refreshScriptPath,
+              connectTimeoutSec,
+              refreshTimeoutSec,
+            },
+            pythonPath: config.pythonPath,
+            timeoutMs: helperTimeoutMs,
+            signal,
+            commandRunner,
+          });
 
       const activeNormalized = helperRes?.activeRefreshExitCode === 0 && helperRes?.activeRefresh?.state === "available"
         ? normalizeVpsClaudeSnapshot({
@@ -955,7 +1021,7 @@ async function fetchVpsClaudeLimitsUncached({
 
       if (activeNormalized?.source === "vps-usage-cli") {
         writeCacheJsonAtomic(cachePath, {
-          host: config.host,
+          host: cacheHost,
           fetched_at_ms: nowMs,
           refreshed_at_ms: nowMs,
           error_cooldown_until_ms: 0,
@@ -964,9 +1030,10 @@ async function fetchVpsClaudeLimitsUncached({
         return activeNormalized;
       }
 
-      const reason = helperRes?.activeRefresh?.reason
-        || helperRes?.activeRefreshError
-        || "Safe Code usage refresh unavailable.";
+      const reason = sanitizeSecretText(
+        helperRes?.activeRefresh?.reason || helperRes?.activeRefreshError || "Safe Code usage refresh unavailable.",
+        config.password,
+      );
       const cooldownUntil = nowMs + errorCooldownMsForReason(reason);
       const passiveFallback = normalizeVpsClaudeSnapshot({
         claudeJson: helperRes?.claudeJson,
@@ -981,25 +1048,27 @@ async function fetchVpsClaudeLimitsUncached({
         : fallback;
 
       writeCacheJsonAtomic(cachePath, {
-        host: config.host,
+        host: cacheHost,
         fetched_at_ms: nowMs,
         refreshed_at_ms: refreshedAtMs,
         error_cooldown_until_ms: cooldownUntil,
+        refresh_error: reason,
         snapshot: cachedRow || cacheState.raw?.snapshot || null,
       });
 
       if (cachedRow) return cachedRow;
       return {
         configured: true,
-        error: sanitizeSecretText(reason, config.password),
+        error: reason,
       };
     } catch (err) {
       const safeMsg = sanitizeSecretText(err?.message || "Failed to refresh VPS Claude Code quota.", config.password);
       writeCacheJsonAtomic(cachePath, {
-        host: config.host,
+        host: cacheHost,
         fetched_at_ms: nowMs,
         refreshed_at_ms: refreshedAtMs,
         error_cooldown_until_ms: nowMs + errorCooldownMsForReason(safeMsg),
+        refresh_error: safeMsg,
         snapshot: cacheState.raw?.snapshot || null,
       });
       if (fallback) return fallback;
@@ -1039,7 +1108,7 @@ async function fetchVpsClaudeLimitsUncached({
     }
 
     writeCacheJsonAtomic(cachePath, {
-      host: config.host,
+      host: cacheHost,
       fetched_at_ms: nowMs,
       refreshed_at_ms: refreshedAtMs,
       error_cooldown_until_ms: 0,
@@ -1065,19 +1134,26 @@ async function fetchVpsClaudeLimits({
   forceRefresh = false,
   signal,
 } = {}) {
-  const config = readVpsClaudeConfig({ home, trackerDir, env });
-  if (!config) return { configured: false };
+  const localConfig = readVpsClaudeConfig({ home, trackerDir, env });
+  if (!localConfig) return { configured: false };
+  if (localConfig.sshUsageInvalid) return { configured: true, error: "Invalid VPS Claude sshUsage configuration." };
+  const config = localConfig.sshUsage
+    ? { ...localConfig, ...localConfig.sshUsage, refreshMode: OPENSSH_USAGE_MODE }
+    : localConfig;
+  const cacheHost = config.refreshMode === OPENSSH_USAGE_MODE
+    ? `ssh://${config.username}@${config.host.toLowerCase()}:${config.port}`
+    : config.host;
 
   const cacheState = readLocalVpsLimitsCache({
     trackerDir,
     home,
-    host: config.host,
+    host: cacheHost,
     refreshCooldownMs: config.refreshCooldownMs,
     nowMs,
   });
 
   if (!forceRefresh) {
-    if (config.refreshMode === "safe-code-usage" && cacheState.activeCache) {
+    if (config.refreshMode !== "passive" && cacheState.activeCache) {
       return cacheState.activeCache;
     }
     if (config.refreshMode === "passive" && cacheState.fresh) {
@@ -1085,12 +1161,13 @@ async function fetchVpsClaudeLimits({
     }
   }
 
-  const key = `${cacheState.cachePath}:${config.host}:${config.refreshMode}`;
+  const key = `${cacheState.cachePath}:${cacheHost}:${config.refreshMode}`;
   const existing = inFlightLimitsByKey.get(key);
   if (existing) return existing;
 
   const promise = fetchVpsClaudeLimitsUncached({
     config,
+    cacheHost,
     commandRunner,
     nowMs,
     providerTimeoutMs,

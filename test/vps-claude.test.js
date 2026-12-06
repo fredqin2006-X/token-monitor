@@ -753,4 +753,72 @@ describe("vps-claude passive quota & transcript mirror", () => {
       nowMs: nowMs + 11 * 60_000,
     }), null);
   });
+
+  it("uses noninteractive OpenSSH for quota, isolates the old host cache, and keeps refresh cooldowns", async () => {
+    const tmp = makeTempHome();
+    try {
+      const nowMs = Date.parse("2026-12-06T08:00:00.000Z");
+      const { trackerDir, config } = writeVpsConfig(tmp, { refreshMode: "safe-code-usage" });
+      const cacheFile = path.join(trackerDir, "claude-vps-usage-limits-cache.json");
+      fs.writeFileSync(cacheFile, JSON.stringify({
+        host: config.host,
+        fetched_at_ms: nowMs,
+        refreshed_at_ms: nowMs,
+        snapshot: { cached_at: new Date(nowMs).toISOString(), five_hour: { utilization: 88 } },
+      }));
+      const sshUsage = {
+        host: "192.0.2.20", port: 2222, username: "usage",
+        identityFile: "identity with spaces",
+      };
+      const options = { home: tmp, env: {}, nowMs };
+      writeVpsConfig(tmp, { sshUsage });
+      assert.equal(readVpsClaudeConfig(options).host, config.host);
+
+      let calls = 0;
+      let fail = true;
+      const commandRunner = (command, args, opts) => {
+        calls++;
+        assert.equal(command, "ssh");
+        assert.ok(args.includes("BatchMode=yes"));
+        assert.ok(args.includes("StrictHostKeyChecking=yes"));
+        assert.ok(args.includes(path.join(trackerDir, sshUsage.identityFile)));
+        assert.deepEqual(args.slice(-7), ["-p", "2222", "-l", "usage", "--", "192.0.2.20", "tokentracker-claude-usage"]);
+        assert.equal(opts.input, undefined);
+        assert.ok(!args.join(" ").includes(config.password));
+        if (fail) return { status: 255, stderr: "SSH connection failed" };
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            activeRefreshExitCode: 0,
+            activeRefresh: {
+              state: "available", sampled_at: nowMs / 1000,
+              windows: { five_hour: { used: 7 }, seven_day: { used: 19 } },
+            },
+            credentialsMeta: { subscriptionType: "pro" },
+          }),
+        };
+      };
+
+      const unavailable = await fetchVpsClaudeLimits({ ...options, commandRunner });
+      assert.equal(unavailable.error, "SSH connection failed");
+      assert.deepEqual(await fetchVpsClaudeLimits({ ...options, commandRunner, nowMs: nowMs + 10_000 }), unavailable);
+      assert.equal(calls, 1);
+
+      fail = false;
+      const live = await fetchVpsClaudeLimits({ ...options, commandRunner, forceRefresh: true });
+      assert.equal(live.five_hour.utilization, 7);
+      assert.equal(live.plan_type, "pro");
+      assert.equal(live.cached, false);
+      await fetchVpsClaudeLimits({ ...options, commandRunner, nowMs: nowMs + 119_999 });
+      assert.equal(calls, 2);
+      await fetchVpsClaudeLimits({ ...options, commandRunner, nowMs: nowMs + 120_000 });
+      assert.equal(calls, 3);
+
+      writeVpsConfig(tmp, { sshUsage: { ...sshUsage, host: "-invalid" } });
+      assert.match((await fetchVpsClaudeLimits({ ...options, commandRunner })).error, /Invalid VPS Claude sshUsage/);
+      assert.equal(calls, 3);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
