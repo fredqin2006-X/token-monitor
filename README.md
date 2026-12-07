@@ -155,6 +155,8 @@ npm run ci:local
 - **主要支持工具**：Claude Code、Codex CLI、AStudio、Cursor、Gemini CLI、Antigravity、Kiro、OpenCode、OpenSquilla、OpenClaw、Every Code、Hermes Agent、GitHub Copilot、Kimi Code、CodeBuddy、WorkBuddy、WorkBuddy AI、Grok Build、oh-my-pi、OmO、pi、Dots、Prime Agent、Craft Agents、Reasonix、Muse Code、Kilo CLI、Kilo Code、Roo Code、Zed Agent、Goose、Droid、Mimo Code、DuMate、ZCode、Qoder、AnythingLLM Desktop、Claude Science、DeepSeek Harness、TRAE、TRAE Work CN、LM Studio、Unsloth Studio、Devin CLI、Cline、MiniMax Code、Command Code、DeepAI Code。
 - **常用环境变量**：
   - `TOKENTRACKER_ALLOWED_ORIGINS`：本 Fork 新增，允许同源访问本地 Dashboard 的远程 Origin（逗号分隔）
+  - `TOKENTRACKER_T3_HOME`：覆盖 Antigravity 会话发现使用的 T3 Code 状态目录，默认沿用 `T3CODE_HOME` 或 `~/.t3`
+  - `TOKENTRACKER_DISABLE_ANTIGRAVITY_QUOTA=1`：关闭 Antigravity 额度查询，详见 [Antigravity 额度文档](docs/antigravity-limits.md)
   - `TOKENTRACKER_NO_TELEMETRY=1` / `DO_NOT_TRACK=1`：关闭匿名遥测
   - `TOKENTRACKER_WSL_MODE`：Windows 下 WSL 扫描模式（`wsl-first` / `native-first` / `wsl-only` / `native-only` / `both`）
   - `TOKENTRACKER_ACODE_HOME`（AStudio 目录覆盖）、`TOKENTRACKER_DUMATE_HOME`（DuMate 目录覆盖）、`TOKENTRACKER_LMSTUDIO_HOME`（LM Studio 目录覆盖）、`TOKENTRACKER_UNSLOTH_DB`（Unsloth Studio 数据库覆盖）、`TOKENTRACKER_DEVIN_DB`（Devin CLI 数据库覆盖）

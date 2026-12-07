@@ -92,6 +92,61 @@ describe("UsageLimitsPanel", () => {
     expect(screen.queryByRole("button", { name: /^Codex/ })).not.toBeInTheDocument();
   });
 
+  it("points to the official Antigravity CLI when automatic quota checks are disabled", async () => {
+    render(<UsageLimitsPanel order={["antigravity"]} antigravity={{ configured: false, limits_status: "disabled" }} />);
+
+    await waitFor(() => expect(screen.getByText("Automatic quota checks are off. Use /usage in the Antigravity CLI to view your limits.")).toBeVisible());
+    expect(screen.queryByText("Not connected")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["X11; Linux x86_64", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
+    ["Windows NT 10.0; Win64", "irm https://antigravity.google/cli/install.ps1 | iex"],
+  ])("shows and copies the official Antigravity install command on %s", async (userAgent, command) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { userAgent, clipboard: { writeText } });
+    render(<UsageLimitsPanel order={["antigravity"]} antigravity={{ configured: false, limits_status: "not_installed" }} />);
+
+    await waitFor(() => expect(screen.getByText(/Antigravity CLI is not installed\./)).toBeVisible());
+    expect(screen.getByText(command)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Copied" })).toBeVisible());
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(command);
+    expect(Boolean(screen.queryByText(/Run in PowerShell\./))).toBe(userAgent.startsWith("Windows"));
+  });
+
+  it("suggests checking sign-in or updates when the installed Antigravity CLI has no quota", async () => {
+    render(<UsageLimitsPanel order={["antigravity"]} antigravity={{ configured: false, limits_status: "unavailable" }} />);
+
+    await waitFor(() => expect(screen.getByText("Quota unavailable. Check your sign-in or update the Antigravity CLI.")).toBeVisible());
+    expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+  });
+
+  it("copies the Ark setup command without expanding its linked subscription", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { userAgent: "Macintosh", clipboard: { writeText } });
+    render(<UsageLimitsPanel order={["codingPlan"]} codingPlan={{ configured: false }}
+      subscriptions={[{
+        id: "s1",
+        provider: "codingPlan",
+        service: "Ark",
+        plan: "Coding Plan",
+        autoRenew: true,
+        nextBillingAt: new Date(Date.now() + 86400000).toISOString(),
+      }]}
+    />);
+
+    const button = screen.getByRole("button", { name: "Copy" });
+    const card = button.closest("[aria-expanded]");
+    expect(card).toHaveAttribute("aria-expanded", "false");
+    expect(fireEvent.keyDown(button, { key: "Enter" })).toBe(true);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveTextContent("Copied"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining("arkcli auth login"));
+    expect(card).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("shows one row per WorkBuddy edition with plan and resource windows in Chinese", async () => {
     setCopyLocale(ZH_CN_LOCALE);
     render(<UsageLimitsPanel order={["workbuddy", "workbuddyAi"]}
@@ -1233,6 +1288,24 @@ describe("UsageLimitsPanel", () => {
     expect(screen.getByText("Cursor")).toBeInTheDocument();
   });
 
+  it("renders Antigravity pace markers only for windows with a reset and known duration", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-20T12:00:00.000Z"));
+    render(<UsageLimitsPanel order={["antigravity"]} displayMode="used"
+      antigravity={{
+        configured: true,
+        secondary_window: { used_percent: 48, reset_at: "2026-08-20T12:22:00.000Z", limit_window_seconds: 18000 },
+        primary_window: { used_percent: 30, reset_at: "2026-08-22T12:00:00.000Z" },
+        quaternary_window: { used_percent: 0, reset_at: null, limit_window_seconds: 18000 },
+      }}
+    />);
+
+    const group = screen.getByText("Antigravity").closest("[role='button']");
+    const markers = group.querySelectorAll('div.absolute.top-0.h-full[style*="width: 2px"]');
+    expect(markers).toHaveLength(1);
+    expect(Number.parseFloat(markers[0].style.left.replace("calc(", ""))).toBeCloseTo((1 - 22 / 300) * 100);
+  });
+
   it("does not duplicate Antigravity cached status with the generic provenance badge", () => {
     render(
       <UsageLimitsPanel
@@ -1697,4 +1770,21 @@ it("hides claudeVps when not configured and renders passive cached bars when con
   expect(screen.getByText("18%")).toBeInTheDocument();
   expect(screen.getByText("34%")).toBeInTheDocument();
   expect(screen.getByText(new RegExp(`^${copy("limits.label.antigravity_cached")}`))).toBeInTheDocument();
+});
+
+it("keeps the named custom service visible through a gateway outage until it is disconnected", () => {
+  setCopyLocale(EN_LOCALE);
+  const service = { configured: true, plan_label: "Team gateway", primary_window: { used_percent: 25 } };
+  const panel = (data) => <UsageLimitsPanel customCredits={data} order={["customCredits"]} />;
+  const { rerender } = render(panel(service));
+  expect(screen.getByText(/Team gateway/)).toBeInTheDocument();
+  rerender(panel({ ...service, provenance: { source: "memory-cache", confidence: "observed", stale: true } }));
+  expect(screen.getByText(/Stale/)).toBeInTheDocument();
+  expect(screen.getByText("25%")).toBeInTheDocument();
+  rerender(panel({ configured: true, plan_label: "Team gateway", error: "Gateway unavailable" }));
+  expect(screen.getByText(/Team gateway/)).toBeInTheDocument();
+  expect(screen.getByText("Gateway unavailable")).toBeInTheDocument();
+  expect(screen.queryByText("25%")).not.toBeInTheDocument();
+  rerender(panel({ configured: false }));
+  expect(screen.queryByText(/Team gateway/)).not.toBeInTheDocument();
 });

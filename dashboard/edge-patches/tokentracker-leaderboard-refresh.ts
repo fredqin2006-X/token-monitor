@@ -1,4 +1,3 @@
-import { attachCloudCostProvenance, coveredRowCost, type CloudCostProvenance } from "./cloud/cost-provenance.ts";
 /**
  * InsForge Edge：排行榜快照刷新。
  * 从 tokentracker_hourly 聚合数据，按 period 写入 tokentracker_leaderboard_snapshots。
@@ -338,6 +337,8 @@ const MODEL_PRICING: Record<string, { input: number; output: number; cache_read:
   "MiniMax-M2.7": { input: 0.3, output: 1.2, cache_read: 0.06, cache_write: 0.375 },
   "MiniMax-M2.7-highspeed": { input: 0.6, output: 2.4, cache_read: 0.06, cache_write: 0.375 },
   "minimax-m3": { input: 0.3, output: 1.2, cache_read: 0.06, cache_write: 0 },
+  "MiniMax-M4": { input: 0.8, output: 3.1, cache_read: 0.05, cache_write: 0.8 },
+  "MiniMax-M3.1-Flash": { input: 0.15, output: 0.6, cache_read: 0.015, cache_write: 0.15 },
   "deepseek-v4-flash": { input: 0.44, output: 1.32, cache_read: 0.014, cache_write: 0.44 },
   "deepseek-v4-pro": { input: 1.32, output: 3.96, cache_read: 0.044, cache_write: 1.32 },
   "deepseek-v4-flash-vision-exp": { input: 0.44, output: 1.32, cache_read: 0.014, cache_write: 0.44 },
@@ -636,6 +637,8 @@ function getModelPricing(model: string, source = "") {
   if (lower.includes("gemini-3") && lower.includes("pro")) return MODEL_PRICING["gemini-3-pro-preview"];
   if (lower.includes("gemini-3")) return MODEL_PRICING["gemini-3-flash-preview"];
   if (lower.includes("gemini-2.5")) return MODEL_PRICING["gemini-2.5-pro"];
+  if (lower.includes("minimax-m3.1-flash") || lower.includes("minimax-m3-1-flash")) return MODEL_PRICING["MiniMax-M3.1-Flash"];
+  if (lower.includes("minimax-m4")) return MODEL_PRICING["MiniMax-M4"];
   if (lower.includes("minimax-m3")) return MODEL_PRICING["minimax-m3"];
   if (lower.includes("minimax-m2.7-highspeed")) return MODEL_PRICING["MiniMax-M2.7-highspeed"];
   if (lower.includes("minimax-m2.7")) return MODEL_PRICING["MiniMax-M2.7"];
@@ -771,10 +774,6 @@ function computeRowCost(row: HourlyRow): number {
     const free = String(row.model || "").toLowerCase();
     if (free.includes("build-free") || free.includes("free-tier") || free.endsWith("-free")) return 0;
   }
-  if (row.cost_provenance && (row.source === "grok" || row.source === "cursor")) {
-    const cost = coveredRowCost(row, computeRowCost);
-    if (cost !== undefined) return cost;
-  }
   if (row.source === "cursor" && /^grok-bot-/i.test(String(row.model || ""))) return 0;
 
   // LM Studio developer-server and LM Link traffic is local inference. Its
@@ -885,7 +884,6 @@ interface HourlyRow {
   cache_creation_input_tokens: number;
   reasoning_output_tokens: number;
   total_cost_usd?: number | null;
-  cost_provenance?: CloudCostProvenance;
   pricing_tier?: string;
 }
 
@@ -1334,21 +1332,11 @@ export default async function (req: Request): Promise<Response> {
       const totalRows: HourlyRow[] = [];
       for (let shardIndex = 0; shardIndex < TOTAL_USER_SHARDS.length; shardIndex += 2) {
         const shardBatch = await Promise.all(
-          TOTAL_USER_SHARDS.slice(shardIndex, shardIndex + 2).map(async ({ from, to }) => {
-            const result = await client.database.rpc("leaderboard_usage_compact_total_shard", {
+          TOTAL_USER_SHARDS.slice(shardIndex, shardIndex + 2).map(({ from, to }) =>
+            client.database.rpc("leaderboard_usage_compact_total_shard", {
               p_to: rangeEnd, p_user_from: from, p_user_to: to,
-            });
-            if (result.error) return result;
-            try {
-              const rows = await attachCloudCostProvenance(client, decodeCompactLeaderboardUsage(result.data as CompactLeaderboardUsage), {
-                p_user_id: null, p_device_id: null, p_from: "1970-01-01T00:00:00Z", p_to: rangeEnd,
-                p_user_from: from, p_user_to: to,
-              });
-              return { ...result, data: rows };
-            } catch {
-              return { data: null, error: { message: "Cost provenance unavailable for token snapshot" } };
-            }
-          }),
+            }),
+          ),
         );
         const failedShard = shardBatch.find((result) => result.error);
         if (failedShard?.error) {
@@ -1356,7 +1344,7 @@ export default async function (req: Request): Promise<Response> {
           break;
         }
         for (const result of shardBatch) {
-          totalRows.push(...(result.data as HourlyRow[]));
+          totalRows.push(...decodeCompactLeaderboardUsage(result.data as CompactLeaderboardUsage));
         }
       }
       groupedData = rpcErr ? null : totalRows;
@@ -1366,15 +1354,7 @@ export default async function (req: Request): Promise<Response> {
         { p_from: rangeStart, p_to: rangeEnd },
       );
       rpcErr = result.error;
-      if (!rpcErr) {
-        try {
-          groupedData = await attachCloudCostProvenance(client, decodeCompactLeaderboardUsage(result.data as CompactLeaderboardUsage), {
-            p_user_id: null, p_device_id: null, p_from: rangeStart, p_to: rangeEnd,
-          });
-        } catch {
-          rpcErr = { message: "Cost provenance unavailable for token snapshot" };
-        }
-      }
+      groupedData = rpcErr ? null : decodeCompactLeaderboardUsage(result.data as CompactLeaderboardUsage);
     }
     const __tAfterRpc = Date.now();
     if (rpcErr) {

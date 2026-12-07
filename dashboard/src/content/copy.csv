@@ -632,6 +632,8 @@ settings.menubar.appearanceHint,ui,SettingsPage,MenuBarSection,mb_appearance_hin
 settings.menubar.appearanceLink,ui,SettingsPage,MenuBarSection,mb_appearance_link,"Open",,active
 settings.menubar.launchAtLogin,ui,SettingsPage,SettingsPage,mb_login,"Launch at login",,active
 settings.menubar.launchAtLoginHint,ui,SettingsPage,SettingsPage,mb_login_hint,"Start TokenTrackerBar automatically when you sign in to macOS.",,active
+settings.menubar.silentStart,ui,SettingsPage,SettingsPage,mb_silent_start,"Silent Start",,active
+settings.menubar.silentStartHint,ui,SettingsPage,SettingsPage,mb_silent_start_hint,"Stay in the menu bar/tray on next launch — no dashboard or pet.",,active
 settings.menubar.syncNow,ui,SettingsPage,SettingsPage,mb_sync_now,"Sync now",,active
 settings.menubar.syncNowHint,ui,SettingsPage,SettingsPage,mb_sync_now_hint,"Trigger an immediate parse and upload of local AI tool logs.",,active
 settings.menubar.syncing,ui,SettingsPage,SettingsPage,mb_syncing,"Syncing…",,active
@@ -656,6 +658,10 @@ menubar.metric.codex_7d,ui,WidgetsPage,MenuBarDisplayCard,metric_codex_7d,"Codex
 menubar.metric.codex_credits,ui,WidgetsPage,MenuBarDisplayCard,metric_codex_credits,"Codex Credit Limit",,active
 menubar.metric.codex_spark_5h,ui,WidgetsPage,MenuBarDisplayCard,metric_codex_spark_5h,"Codex Spark 5h Limit",,active
 menubar.metric.codex_spark_7d,ui,WidgetsPage,MenuBarDisplayCard,metric_codex_spark_7d,"Codex Spark 7d Limit",,active
+menubar.metric.antigravity_claude_7d,ui,WidgetsPage,MenuBarDisplayCard,metric_antigravity_claude_7d,"Antigravity Claude 7d Limit",,active
+menubar.metric.antigravity_claude_5h,ui,WidgetsPage,MenuBarDisplayCard,metric_antigravity_claude_5h,"Antigravity Claude 5h Limit",,active
+menubar.metric.antigravity_gemini_7d,ui,WidgetsPage,MenuBarDisplayCard,metric_antigravity_gemini_7d,"Antigravity Gemini 7d Limit",,active
+menubar.metric.antigravity_gemini_5h,ui,WidgetsPage,MenuBarDisplayCard,metric_antigravity_gemini_5h,"Antigravity Gemini 5h Limit",,active
 share.modal.title,share,DashboardPage,ShareModal,title,"Share your stats",,active
 share.modal.subtitle,share,DashboardPage,ShareModal,subtitle,"Generate a poster-style card and share anywhere.",,active
 share.modal.close,share,DashboardPage,ShareModal,close,"Close",,active
@@ -847,11 +853,18 @@ limits.label.antigravity_gemini_5h,ui,LimitsPage,UsageLimitsPanel,antigravity_ge
 limits.label.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live,"live",,active
 limits.label.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached,"cached",,active
 limits.tooltip.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live_tooltip,"Real-time limits retrieved from your Antigravity Google account.",,active
-limits.tooltip.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached_tooltip,"Cached limits. Refreshes from your Antigravity login; the app does not need to be open.",,active
+limits.tooltip.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached_tooltip,"Last recorded Antigravity quota.",,active
 limits.tooltip.qoder_cached,ui,LimitsPage,UsageLimitsPanel,qoder_cached_tooltip,"Cached limits. Run Qoder to refresh.",,active
 limits.tooltip.claude_vps_cached,ui,LimitsPage,UsageLimitsPanel,tooltip_claude_vps_cached,"Cached VPS Claude Code limits. Click Refresh to update.",,active
 limits.bar.sub_one_percent,ui,LimitsPage,UsageLimitsPanel,bar_sub_one_percent,"<1",,active
 limits.status.not_connected,ui,LimitsPage,UsageLimitsPanel,status_not_connected,"Not connected",,active
+limits.antigravity.status.disabled,ui,LimitsPage,UsageLimitsPanel,status,Automatic quota checks are off. Use /usage in the Antigravity CLI to view your limits.,,active
+limits.antigravity.status.not_installed,ui,LimitsPage,UsageLimitsPanel,status,Antigravity CLI is not installed.,,active
+limits.antigravity.status.powershell,ui,LimitsPage,UsageLimitsPanel,status,Run in PowerShell.,,active
+limits.antigravity.status.command_unix,ui,LimitsPage,UsageLimitsPanel,command,curl -fsSL https://antigravity.google/cli/install.sh | bash,,active
+limits.antigravity.status.command_windows,ui,LimitsPage,UsageLimitsPanel,command,irm https://antigravity.google/cli/install.ps1 | iex,,active
+limits.antigravity.status.unavailable,ui,LimitsPage,UsageLimitsPanel,status,Quota unavailable. Check your sign-in or update the Antigravity CLI.,,active
+limits.antigravity.status.setup,ui,LimitsPage,UsageLimitsPanel,setup,Show quotas from the official CLI,,active
 limits.status.no_data,ui,LimitsPage,UsageLimitsPanel,status_no_data,"No live limit data returned",,active
 limits.opencodeGo.status.inactive,ui,LimitsPage,UsageLimitsPanel,opencode_go_status_inactive,"OpenCode Go subscription is inactive",,active
 limits.status.all_hidden,ui,LimitsPage,UsageLimitsPanel,status_all_hidden,"All limit providers are hidden. Open display settings to show them.",,active
