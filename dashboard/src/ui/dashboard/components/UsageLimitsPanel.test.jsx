@@ -69,6 +69,29 @@ describe("UsageLimitsPanel", () => {
     setCopyLocale(EN_LOCALE);
   });
 
+  it("shows each Codex++ account with its own windows and no duplicate local account", () => {
+    const codex = {
+      configured: true,
+      primary_window: { used_percent: 10 },
+      accounts: [
+        { id: "first", configured: true, matches_local: true, plan_label: "Plus", primary_window: { used_percent: 10 } },
+        { id: "second", configured: true, plan_label: "Pro Lite", secondary_window: { used_percent: 42 }, cached: true },
+      ],
+    };
+    const { rerender } = render(<UsageLimitsPanel order={["codex"]} codex={codex} />);
+    const first = screen.getByRole("button", { name: /^Codex\+\+ Account 1/ });
+    const second = screen.getByRole("button", { name: /^Codex\+\+ Account 2/ });
+    expect(screen.getAllByRole("button", { name: /^Codex/ })).toHaveLength(2);
+    expect(within(first).getByText("10%")).toBeInTheDocument();
+    expect(within(second).getByText("42%")).toBeInTheDocument();
+    expect(within(second).getByText("cached")).toBeInTheDocument();
+    fireEvent.click(second);
+    expect(first).toHaveAttribute("aria-expanded", "false");
+    expect(second).toHaveAttribute("aria-expanded", "true");
+    rerender(<UsageLimitsPanel order={["codex"]} codex={codex} visibility={{ codex: false }} />);
+    expect(screen.queryByRole("button", { name: /^Codex/ })).not.toBeInTheDocument();
+  });
+
   it("shows one row per WorkBuddy edition with plan and resource windows in Chinese", async () => {
     setCopyLocale(ZH_CN_LOCALE);
     render(<UsageLimitsPanel order={["workbuddy", "workbuddyAi"]}

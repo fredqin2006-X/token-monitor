@@ -21,6 +21,7 @@ const {
   refreshCodexTokens,
   persistRefreshedAuth,
 } = require("./codex-token-refresh");
+const { readCodexPlusLimits } = require("./codex-plus-limits");
 const {
   isCursorInstalled,
   extractCursorAuth,
@@ -109,7 +110,8 @@ function usageLimitsSelectionKey(options) {
   const devin = options?.devinEnabled === true ? "on" : "off";
   const antigravity = isAntigravityQuotaDisabled() ? "off" : "on";
   const hidden = normalizeHiddenProviders(options?.hiddenProviders);
-  return `${devin}-${antigravity}${hidden ? `-${hidden.join("+")}` : ""}`;
+  const codexPlus = options?.allowCodexPlus === true && !hidden?.includes("codex") ? "-codex-plus" : "";
+  return `${devin}-${antigravity}${hidden ? `-${hidden.join("+")}` : ""}${codexPlus}`;
 }
 const CACHE_TTL_MS = 2 * 60 * 1000;
 // Must stay below the macOS app's post-reset re-fetch grace (10s in
@@ -4751,6 +4753,7 @@ async function fetchUsageLimitsUncached({
   providerTimeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
   forceRefresh = false,
   devinEnabled = false,
+  allowCodexPlus = false,
   // Provider visibility gate (#956): ids to skip entirely — no upstream call,
   // no credential read, no subprocess, no cache read/write. Null/empty means
   // "fetch every configured provider" (the legacy behavior clients that don't
@@ -4829,6 +4832,9 @@ async function fetchUsageLimitsUncached({
   const codexToken = codexAuthRefreshed?.accessToken || null;
   const codexAccountId = codexAuthRefreshed?.accountId || null;
   const codexPlanType = codexAuthRefreshed?.planType || null;
+  const codexPlusLimits = allowCodexPlus && !hiddenSet.has("codex")
+    ? readCodexPlusLimits({ home, env, nowMs: injectedNowMs }, codexAuthRefreshed?.authJson).catch(() => [])
+    : [];
 
   // Skip the upstream Claude call entirely while a 429 cooldown is active — calling again
   // just renews the penalty. The result handling below serves cache or a cooldown message.
@@ -5188,6 +5194,13 @@ async function fetchUsageLimitsUncached({
       codex = { configured: true, error: codexResult?.reason?.message || "Unknown error" };
     }
   }
+  const codexAccounts = (await codexPlusLimits).map((account) => {
+    const limits = account.matches_local && codexLiveUsageSucceeded
+      ? { ...account, ...codex, plan_type: codexPlanType || account.plan_type, cached: false }
+      : account;
+    const plan = limits.plan_type === "prolite" ? "pro lite" : limits.plan_type;
+    return withPlanLabel(limits, plan, "Codex");
+  });
 
   // OpenCode Go: persist last successful windows so a transient timeout/5xx
   // (common on GFW-affected routes to opencode.ai) serves stale bars instead of
@@ -5511,7 +5524,10 @@ async function fetchUsageLimitsUncached({
     fetched_at: new Date(nowMs).toISOString(),
     claude: claude.limits_status === "not_applicable" ? claude : withPlanLabel(claude, claudePlanType, "Claude"),
     claudeVps: withPlanLabel(claudeVps, claudeVps?.plan_type, "Claude"),
-    codex: withPlanLabel(codex, codex.plan_type, "Codex"),
+    codex: {
+      ...withPlanLabel(codex, codex.plan_type, "Codex"),
+      ...(codexAccounts.length > 0 ? { accounts: codexAccounts } : {}),
+    },
     cursor: withPlanLabel(cursorLimits, cursorLimits.membership_type, "Cursor"),
     // Kimi's subType (TYPE_PURCHASE/TYPE_EVENT) is the credit *source*, not a plan
     // tier, and membership.level is an opaque enum (LEVEL_INTERMEDIATE) with no

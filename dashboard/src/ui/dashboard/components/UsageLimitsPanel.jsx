@@ -1743,17 +1743,50 @@ export function UsageLimitsPanel({ claude, claudeVps, codex, cursor, gemini, kim
   // entered by hand — that data keeps its row regardless of visibility prefs.
   const groups = effectiveOrder
     .filter((id) => !visibility || visibility[id] !== false || subscriptionByProvider.has(id))
-    .map((id) => {
-      return renderProviderGroup(
+    .flatMap((id) => {
+      const subscription = subscriptionByProvider.get(id) || null;
+      const toggle = (key) => () => setExpandedId((prev) => (prev === key ? null : key));
+      const providerGroup = () => renderProviderGroup(
         id,
         dataById[id],
         effectiveMode,
         expandedId === id,
-        () => setExpandedId((prev) => (prev === id ? null : id)),
-        subscriptionByProvider.get(id) || null,
+        toggle(id),
+        subscription,
         now,
         onProviderKeySaved,
       );
+      if (id !== "codex" || visibility?.codex === false || !codex?.accounts?.length) {
+        return [providerGroup()];
+      }
+      const hasMatchingAccount = codex.accounts.some((account) => account.matches_local);
+      const showLocal = !hasMatchingAccount && codex.configured;
+      const accountGroups = codex.accounts.map((account, index) => {
+        const key = `codex-plus:${account.id}`;
+        const title = copy("limits.codex_plus.account", { number: index + 1 });
+        const showSubscription = hasMatchingAccount ? account.matches_local : !showLocal && index === 0;
+        const badge = account.cached ? (
+          <StatusBadge
+            label={copy("limits.label.antigravity_cached")}
+            age={ago(account.cached_at)}
+            tone={account.stale ? "stale" : "cached"}
+            tooltip={copy("limits.codex_plus.cached")}
+          />
+        ) : null;
+        const group = renderConfiguredProvider(
+          id,
+          account,
+          account.plan_label ? `${title} · ${account.plan_label}` : title,
+          effectiveMode,
+          expandedId === key,
+          toggle(key),
+          badge,
+          showSubscription ? subscription : null,
+          now,
+        );
+        return <React.Fragment key={key}>{group}</React.Fragment>;
+      });
+      return showLocal ? [providerGroup(), ...accountGroups] : accountGroups;
     })
     .filter(Boolean);
 

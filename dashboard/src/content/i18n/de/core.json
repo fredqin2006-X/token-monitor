@@ -412,6 +412,8 @@
   "limits.label.claude_7d": "7d",
   "limits.label.claude_opus": "Opus",
   "limits.label.codex_5h": "5h",
+  "limits.codex_plus.account": "Codex++-Konto {{number}}",
+  "limits.codex_plus.cached": "Das zuletzt von Codex++ für dieses Konto gespeicherte Limit.",
   "limits.label.codex_7d": "7d",
   "limits.label.codex_spark_5h": "Spark 5h",
   "limits.label.codex_spark_7d": "Spark 7d",

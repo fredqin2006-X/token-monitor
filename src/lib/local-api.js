@@ -4353,6 +4353,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           // Legacy unauthenticated readers can still fetch public provider
           // rows, but cannot read the custom gateway config or poll its API.
           allowCustomCredits: localAuthorized,
+          allowCodexPlus: localAuthorized,
           hiddenProviders,
         });
         json(res, data);

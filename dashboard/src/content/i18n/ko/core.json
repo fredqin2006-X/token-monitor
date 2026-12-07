@@ -204,6 +204,8 @@
   "limits.label.claude_7d": "7d",
   "limits.label.claude_opus": "Opus",
   "limits.label.codex_5h": "5h",
+  "limits.codex_plus.account": "Codex++ 계정 {{number}}",
+  "limits.codex_plus.cached": "Codex++가 이 계정에 대해 마지막으로 저장한 사용 한도입니다.",
   "limits.label.codex_7d": "7d",
   "limits.label.codex_credits": "크레딧",
   "limits.label.codex_spark_5h": "Spark 5h",

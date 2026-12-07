@@ -229,6 +229,8 @@
   "limits.label.claude_7d": "7d",
   "limits.label.claude_opus": "Opus",
   "limits.label.codex_5h": "5h",
+  "limits.codex_plus.account": "Codex++ 账号 {{number}}",
+  "limits.codex_plus.cached": "Codex++ 为此账号保存的最近一次额度。",
   "limits.label.codex_7d": "7d",
   "limits.label.codex_credits": "额度",
   "limits.label.codex_spark_5h": "Spark 5h",

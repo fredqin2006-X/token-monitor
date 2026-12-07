@@ -47,7 +47,7 @@ function withoutHiddenProviders(
 
 type CodexLimitWindow = {
   readonly used_percent: number;
-  readonly reset_at?: number;
+  readonly reset_at?: number | null;
   readonly limit_window_seconds?: number;
 };
 
@@ -84,6 +84,15 @@ type CodexUsageLimits = {
   readonly spark_primary_window?: CodexLimitWindow | null;
   readonly spark_secondary_window?: CodexLimitWindow | null;
   readonly reset_credits?: CodexResetCredits | null;
+  readonly accounts?: readonly CodexPlusAccountLimits[];
+};
+
+type CodexPlusAccountLimits = Omit<CodexUsageLimits, "accounts"> & {
+  readonly id: string;
+  readonly matches_local: boolean;
+  readonly cached?: boolean;
+  readonly cached_at?: string;
+  readonly stale?: boolean;
 };
 
 interface UsageLimitsData {
