@@ -822,6 +822,56 @@ describe("vps-claude passive quota & transcript mirror", () => {
     }
   });
 
+  it("submits only the selected native Claude Code usage command and requires a fresh sample", () => {
+    const wrapper = path.resolve(__dirname, "../scripts/vps-claude-quota.py");
+    const py = cp.spawnSync("python", ["-B", "-c", `
+import runpy, sys
+from unittest.mock import patch
+
+quota = runpy.run_path(sys.argv[1])
+submit = quota["submit_usage"]
+active_sample = quota["active_sample"]
+prompt = '\\u276f\\u00a0Try "refactor <filepath>"'
+selected = '  \\u276f /usage    Show session cost, plan usage, and activity stats'
+usage_input = '\\u276f\\u00a0/usage'
+
+def simulate(frames):
+    keys = []
+    screens = iter(frames)
+    def tmux(action, *args):
+        if action == "capture-pane":
+            return next(screens)
+        keys.append(args[2:])
+    with patch("time.monotonic", side_effect=range(len(frames) + 1)), patch("time.sleep"):
+        result = submit(tmux, len(frames))
+    return result, keys
+
+result, keys = simulate([prompt, selected + "\\n" + usage_input])
+assert result and keys == [("-l", "/usage"), ("Enter",)], keys
+result, keys = simulate([prompt, usage_input, selected + "\\n" + usage_input + "-credits"])
+assert result is None and keys == [("-l", "/usage")], keys
+result, keys = simulate(["Other workspace\\n\\u276f No, exit"])
+assert result is None and not keys
+trust = "This is your home folder"
+decline = trust + "\\n\\u276f No, exit"
+result, keys = simulate([decline, decline, trust + "\\n\\u276f Yes, I trust this folder",
+                         prompt, selected + "\\n" + usage_input])
+assert result and keys == [("Down",), ("Down",), ("Enter",), ("-l", "/usage"), ("Enter",)], keys
+
+cache = {"fetchedAtMs": 2001, "utilization": {
+    "five_hour": {"utilization": 0},
+    "seven_day": {"utilization": 5},
+}}
+assert active_sample(cache, 2001) is None
+assert active_sample(cache, 2000)["activeRefresh"]["windows"] == {
+    "five_hour": {"used": 0}, "seven_day": {"used": 5},
+}
+`, wrapper], { encoding: "utf8" });
+    if (py.error?.code === "ENOENT") return;
+    assert.ifError(py.error);
+    assert.equal(py.status, 0, py.stderr);
+  });
+
   it("mirrors only Safe Code model usage over OpenSSH and keeps the file identity on append", async () => {
     const tmp = makeTempHome();
     try {

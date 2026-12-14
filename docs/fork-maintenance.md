@@ -23,6 +23,12 @@ git diff --stat upstream/main HEAD
 
 合并后复查速率页入口、`tokentracker-token-rate` 本地接口、CodeBuddy 和 Antigravity 会话统计，以及同源访问。跑完相关验证，再按上面的流程提交后续改动并推送。
 
+## VPS Claude 额度
+
+面板通过专用 SSH 密钥执行 `tokentracker-claude-usage`。将 [VPS 助手](../scripts/vps-claude-quota.py) 安装到 SSH 强制命令指向的位置（默认 `/usr/local/libexec/tokentracker-claude-quota.py`）。VPS 需要 `tmux`，且 SSH 登录用户须已使用 `~/.local/bin/claude` 登录 Claude 订阅。助手在独立终端中确认并执行原生 `/usage`，只将本次查询更新的额度缓存作为实时数据返回。
+
+部署后在面板刷新 VPS Claude，确认返回 `source: vps-usage-cli`、`stale: false`，并核对采样和重置时间。
+
 ## 速率口径与验证
 
 跨客户端比较采用 [vLLM 的 TPOT 定义](https://docs.vllm.ai/en/stable/benchmarking/cli/)。每个有效流式请求贡献 `生成 Token 数 − 1` 和首末 Token 间隔。平均值用两项各自求和后相除，近期值取最近三个完成样本，峰值取单请求最大值。速率页每 5 秒刷新完成样本。首 Token 延迟单独统计，并显示有该数据的样本数。
