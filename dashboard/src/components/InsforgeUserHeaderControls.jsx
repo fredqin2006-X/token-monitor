@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import { RefreshCw } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useInsforgeAuth } from "../contexts/InsforgeAuthContext.jsx";
 import { useLoginModal } from "../contexts/LoginModalContext.jsx";
@@ -56,7 +57,7 @@ export function InsforgeUserHeaderControls({ className, variant = "header", coll
   // Subscribe to locale so labels re-render on language switch.
   useLocale();
   const isSidebar = variant === "sidebar";
-  const { enabled, loading, signedIn, user, displayName } = useInsforgeAuth();
+  const { enabled, loading, reconnecting, retryRestore, signedIn, user, displayName } = useInsforgeAuth();
   const billing = useCloudAccount({ enabled: isSidebar && enabled && !loading && signedIn && isOfficialInsforgeInstance() });
   const proActive = isSidebar && !billing.error && isCurrentProAccount(billing.account);
   const { openLoginModal } = useLoginModal();
@@ -70,6 +71,17 @@ export function InsforgeUserHeaderControls({ className, variant = "header", coll
   }, [avatarSrc]);
 
   if (!enabled) return null;
+
+  if (reconnecting) {
+    return (
+      <button type="button" onClick={retryRestore} aria-label={copy("auth.reconnect.retry")}
+        title={copy("auth.reconnect.retry")}
+        className={cn("flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs text-oai-gray-500 hover:text-oai-black dark:hover:text-white", className)}>
+        <RefreshCw size={15} aria-hidden />
+        {!collapsed && <span role="status">{copy("auth.reconnect.pending")}</span>}
+      </button>
+    );
+  }
 
   if (loading) {
     return (
@@ -112,6 +124,7 @@ export function InsforgeUserHeaderControls({ className, variant = "header", coll
         type="button"
         onClick={openLoginModal}
         className={cn(
+          "tt-sign-in",
           "shrink-0 inline-flex h-9 items-center justify-center gap-1.5 rounded-md px-4 text-sm font-medium transition-colors duration-200 ease-out shadow-sm ring-1 ring-oai-gray-200 dark:ring-white/10 bg-oai-gray-900 text-white hover:bg-oai-gray-800 active:bg-oai-gray-950 dark:bg-white dark:text-oai-gray-900 dark:hover:bg-oai-gray-100 dark:active:bg-oai-gray-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-oai-gray-950",
           className,
         )}

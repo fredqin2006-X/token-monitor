@@ -22,9 +22,10 @@ const PROD_INSFORGE_ANON_KEY =
 export const INSFORGE_INSTANCE_CHANGED_EVENT = "tt.insforgeInstanceChanged";
 const INSTANCE_STORAGE_KEY = "tt.insforge.instance";
 type RuntimeConfiguration = {
-  baseUrl?: string; anonKey?: string; dashboardUrl?: string; configurationError?: string; localHosts?: string[];
+  baseUrl?: string; anonKey?: string; dashboardUrl?: string; configurationError?: string;
   sessionMigration?: boolean;
   cloudflareReads?: boolean;
+  localHosts?: string[];
 };
 declare global {
   interface Window { __TOKENTRACKER_RUNTIME_CONFIG__?: RuntimeConfiguration; }

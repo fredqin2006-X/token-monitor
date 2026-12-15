@@ -1,3 +1,4 @@
+const { baseSource } = require("./profile-source");
 const { COST_TOKEN_FIELDS, mergeCostCoverage, eventCostCoverage } = require("./cost-provenance");
 const { preserveLegacyClaudeGroups, preserveLegacyClaudePrefix, createBackendResolver, mergeBackendUsage, claudeLines } = require("./claude-backend");
 const { claudeUserIdentity, collectClaudeForkAliases } = require("./claude-user-identity");
@@ -12,6 +13,7 @@ const crypto = require("node:crypto");
 const { ensureDir, writeJson, chmod600IfPossible } = require("./fs");
 const { physicalJsonlRecords } = require("./jsonl-lines");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
+const { findAntigravityProtoFields, extractAntigravityGenInfo, antigravityGenerationIdentity } = require("./antigravity-usage");
 const wsl = require("./wsl-probe");
 const { resolveInstallPaths } = require("./install-resolver");
 const { expandHome } = require("./scan-roots");
@@ -307,7 +309,7 @@ async function listGeminiSessionFiles(tmpDir) {
     const chats = await safeReadDir(chatsDir);
     for (const entry of chats) {
       if (!entry.isFile()) continue;
-      if (!entry.name.startsWith("session-") || !entry.name.endsWith(".json")) continue;
+      if (!entry.name.startsWith("session-") || (!entry.name.endsWith(".json") && !entry.name.endsWith(".jsonl"))) continue;
       out.push(path.join(chatsDir, entry.name));
     }
   }
@@ -1112,7 +1114,7 @@ async function parseClaudeIncremental({
     : null;
   let sdkRecoveryDeferred = 0;
   preserveLegacyClaudeGroups(files.filter((entry) =>
-    (typeof entry === "string" ? defaultSource : normalizeSourceInput(entry?.source) || defaultSource) === "claude"
+    baseSource(typeof entry === "string" ? defaultSource : normalizeSourceInput(entry?.source) || defaultSource) === "claude"
   ).map((entry) => typeof entry === "string" ? entry : entry?.path), path.dirname(queuePath));
   // Resolve all changed-file lineage before counting: fork files may sort first.
   const forkTimes = new Map();
@@ -1185,7 +1187,7 @@ async function parseClaudeIncremental({
     const recoverSdkPrefix = occupiedSdkWindows && startOffset > 0 &&
       fileSource === "claude" && !prev.duplicateOf && prev.claudeSdkRecoveryDone !== true;
 
-    if (fileSource === "claude") preserveLegacyClaudePrefix(filePath, path.dirname(queuePath), startOffset);
+    if (baseSource(fileSource) === "claude") preserveLegacyClaudePrefix(filePath, path.dirname(queuePath), startOffset);
     let fileId = null;
     if (seenFileIds) {
       const cachedFileId =
@@ -1297,9 +1299,15 @@ async function parseClaudeIncremental({
           publicRepoResolver,
           projectState,
         });
-        projectRef = projectContext?.projectRef || null;
-        projectKey = projectContext?.projectKey || null;
-        nextProjectFileContext = buildProjectFileContext(projectContext);
+        if (projectContext?.configError) {
+          // Inconclusive lookup: keep the last verified attribution and mark
+          // the cached context retryable (#1242).
+          nextProjectFileContext = buildProjectFileContext(projectContext);
+        } else {
+          projectRef = projectContext?.projectRef || null;
+          projectKey = projectContext?.projectKey || null;
+          nextProjectFileContext = buildProjectFileContext(projectContext);
+        }
       } else {
         projectRef = null;
         projectKey = null;
@@ -1320,7 +1328,7 @@ async function parseClaudeIncremental({
       projectKey,
       seenMessageHashes,
       forkAliases,
-      backendResolver: fileSource === "claude" ? createBackendResolver(filePath, path.dirname(queuePath)) : null,
+      backendResolver: baseSource(fileSource) === "claude" ? createBackendResolver(filePath, path.dirname(queuePath)) : null,
       omoResponseIds,
       occupiedSdkWindows: recoverSdkPrefix ? occupiedSdkWindows : null,
     });
@@ -3332,6 +3340,45 @@ async function parseClaudeFile({
   return { endOffset: byteOffset, eventsAggregated, sdkRecoveryDeferred };
 }
 
+function parseGeminiSessionMessages(raw, filePath) {
+  if (typeof filePath === "string" && filePath.endsWith(".jsonl")) {
+    const messages = [];
+    const seenTokensById = new Map();
+    const lines = raw.split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx].trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch (_e) {
+        continue;
+      }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+      if (lineIdx === 0 && !obj.type && typeof obj.sessionId === "string") continue;
+      if ("$set" in obj && !obj.type) continue;
+      if (typeof obj.id === "string" && obj.id) {
+        const tok = normalizeGeminiTokens(obj.tokens);
+        if (seenTokensById.has(obj.id)) {
+          const prevTok = seenTokensById.get(obj.id);
+          if (!tok || (prevTok && sameGeminiTotals(tok, prevTok))) continue;
+        }
+        seenTokensById.set(obj.id, tok);
+      }
+      messages.push(obj);
+    }
+    return messages;
+  }
+
+  let session;
+  try {
+    session = JSON.parse(raw);
+  } catch (_e) {
+    return null;
+  }
+  return Array.isArray(session?.messages) ? session.messages : [];
+}
+
 async function parseGeminiFile({
   filePath,
   startIndex,
@@ -3349,14 +3396,10 @@ async function parseGeminiFile({
   const raw = await fs.readFile(filePath, "utf8").catch(() => "");
   if (!raw.trim()) return { lastIndex: startIndex, lastTotals, lastModel, eventsAggregated: 0 };
 
-  let session;
-  try {
-    session = JSON.parse(raw);
-  } catch (_e) {
+  const messages = parseGeminiSessionMessages(raw, filePath);
+  if (messages === null) {
     return { lastIndex: startIndex, lastTotals, lastModel, eventsAggregated: 0 };
   }
-
-  const messages = Array.isArray(session?.messages) ? session.messages : [];
   if (startIndex >= messages.length) {
     startIndex = -1;
     lastTotals = null;
@@ -4358,11 +4401,20 @@ function normalizeProjectState(raw) {
 function normalizeOpencodeState(raw) {
   const state = raw && typeof raw === "object" ? raw : {};
   const messages = state.messages && typeof state.messages === "object" ? state.messages : {};
-  return {
+  const out = {
     messages,
     dbCursor: state.dbCursor && typeof state.dbCursor === "object" ? state.dbCursor : null,
     updatedAt: typeof state.updatedAt === "string" ? state.updatedAt : null,
   };
+  if (state.dbCursors && typeof state.dbCursors === "object" && !Array.isArray(state.dbCursors)) {
+    const dbCursors = {};
+    for (const [key, value] of Object.entries(state.dbCursors)) {
+      if (!key || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      dbCursors[key] = value;
+    }
+    out.dbCursors = dbCursors;
+  }
+  return out;
 }
 
 function normalizeQoderState(raw) {
@@ -4537,6 +4589,7 @@ function recordOpencodeMessage({
   fingerprint,
   attribution,
   dedupedForkCopy = false,
+  sourceUpdatedAt = null,
 }) {
   if (!messageIndex || !messageKey) return;
   const prev = messageIndex[messageKey];
@@ -4546,11 +4599,21 @@ function recordOpencodeMessage({
   const prevAttribution = normalizeOpencodeAttribution(prev?.attribution);
   const nextAttribution = normalizeOpencodeAttribution(attribution) || prevAttribution;
   const prevDeduped = prev?.dedupedForkCopy === true;
+  const prevUpdatedAt =
+    Number.isFinite(Number(prev?.sourceUpdatedAt)) && Number(prev.sourceUpdatedAt) > 0
+      ? Math.floor(Number(prev.sourceUpdatedAt))
+      : null;
+  const incomingUpdatedAt =
+    Number.isFinite(Number(sourceUpdatedAt)) && Number(sourceUpdatedAt) > 0
+      ? Math.floor(Number(sourceUpdatedAt))
+      : null;
+  const nextUpdatedAt = incomingUpdatedAt || prevUpdatedAt;
   if (
     sameGeminiTotals(totals, prevTotals) &&
     prevFingerprint === nextFingerprint &&
     sameOpencodeAttribution(prevAttribution, nextAttribution) &&
-    prevDeduped === Boolean(dedupedForkCopy)
+    prevDeduped === Boolean(dedupedForkCopy) &&
+    prevUpdatedAt === nextUpdatedAt
   ) return;
 
   if (
@@ -4570,6 +4633,7 @@ function recordOpencodeMessage({
   if (nextFingerprint) entry.fingerprint = nextFingerprint;
   if (nextAttribution) entry.attribution = encodeOpencodeAttribution(nextAttribution);
   if (dedupedForkCopy) entry.dedupedForkCopy = true;
+  if (nextUpdatedAt) entry.sourceUpdatedAt = nextUpdatedAt;
   messageIndex[messageKey] = entry;
   if (fingerprintIndex && nextFingerprint && !dedupedForkCopy) {
     if (!fingerprintIndex.has(nextFingerprint)) {
@@ -4987,6 +5051,11 @@ async function resolveProjectMetaForPath(startDir, cache) {
   const visited = [];
   let current = startDir;
   const root = path.parse(startDir).root;
+  let configError = null;
+  const onConfigError = (error) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") configError = error;
+    return null;
+  };
   while (current) {
     if (cache && cache.has(current)) {
       const cached = cache.get(current);
@@ -4995,13 +5064,14 @@ async function resolveProjectMetaForPath(startDir, cache) {
     }
     visited.push(current);
 
-    const configPath = await resolveGitConfigPath(current);
-    if (configPath) {
-      const configStat = await fs.stat(configPath).catch(() => null);
-      const remoteUrl = await readGitRemoteUrl(configPath);
+    const configPath = await resolveGitConfigPath(current, onConfigError);
+    if (configPath || configError) {
+      const configStat = configPath && await fs.stat(configPath).catch(onConfigError);
+      const remoteUrl = configPath && await readGitRemoteUrl(configPath, onConfigError);
       const projectRef = canonicalizeProjectRef(remoteUrl);
       const meta = {
         projectRef: projectRef || null,
+        configError,
         repoRoot: current,
         configPath,
         configMtimeMs:
@@ -5028,6 +5098,10 @@ async function resolveProjectMetaForPath(startDir, cache) {
 
 function addProjectFileContext(contexts, projectContext) {
   if (!Array.isArray(contexts) || !projectContext || typeof projectContext !== "object") return;
+  if (projectContext.configError) {
+    contexts.push(projectContext);
+    return;
+  }
   const configPath =
     typeof projectContext.configPath === "string" && projectContext.configPath
       ? projectContext.configPath
@@ -5055,6 +5129,10 @@ function buildProjectFileContext(projectContexts, checkedAtMs = Date.now()) {
       configSize: Number.isFinite(context.configSize) ? context.configSize : null,
     });
   }
+  if (contexts.some((context) => context?.configError)) {
+    // Inconclusive lookup: never fresh, so the next sync retries.
+    return { retry: true };
+  }
   if (configs.length === 0) return { absent: true, checkedAtMs };
   if (configs.length > 1) return { configs };
   const [config] = configs;
@@ -5074,6 +5152,7 @@ async function isProjectFileContextFresh(projectFileContext, options = {}) {
     options.freshnessCache && typeof options.freshnessCache === "object"
       ? options.freshnessCache
       : null;
+  if (projectFileContext.retry === true) return false;
   if (projectFileContext.absent === true) {
     const checkedAtMs = Number(projectFileContext.checkedAtMs);
     return Number.isFinite(checkedAtMs) && checkedAtMs > 0 && nowMs - checkedAtMs < absentTtlMs;
@@ -5240,13 +5319,26 @@ async function resolveProjectContextForPath({
   if (!startDir) return null;
   const projectMeta = await resolveProjectMetaForPath(startDir, projectMetaCache);
   if (!projectMeta) return null;
+  // A worktree can still supply a remote through its common config. Without
+  // a readable remote, an access failure is insufficient evidence for a purge.
   const resolver =
     typeof publicRepoResolver === "function" ? publicRepoResolver : defaultPublicRepoResolver;
-  const meta = await resolver({
+  const canResolve = !projectMeta.configError || projectMeta.projectRef;
+  const meta = canResolve && await resolver({
     projectRef: projectMeta.projectRef,
     repoRoot: projectMeta.repoRoot,
     cache: publicRepoCache,
   });
+  if (projectMeta.configError && meta?.status !== "public_verified") {
+    // Keep the config fingerprint so cached contexts stay retryable instead
+    // of being stored as "confirmed absent" (#1242).
+    return {
+      configError: projectMeta.configError,
+      configPath: projectMeta.configPath || null,
+      configMtimeMs: projectMeta.configMtimeMs ?? null,
+      configSize: projectMeta.configSize ?? null,
+    };
+  }
   const repoRootHash = projectMeta.repoRoot ? hashRepoRoot(projectMeta.repoRoot) : null;
   const normalized = {
     ...(meta || {}),
@@ -5315,18 +5407,32 @@ async function resolveClaudeFileCwd(filePath) {
   return null;
 }
 
-async function resolveGitConfigPath(rootDir) {
+async function readGitPointerFile(gitPath) {
+  const handle = await fs.open(gitPath, "r");
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) return null;
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function resolveGitConfigPath(rootDir, onError = () => null) {
   const gitPath = path.join(rootDir, ".git");
-  const st = await fs.stat(gitPath).catch(() => null);
+  const st = await fs.stat(gitPath).catch(onError);
   if (!st) return null;
   if (st.isDirectory()) {
     const configPath = path.join(gitPath, "config");
-    const cfg = await fs.stat(configPath).catch(() => null);
+    const cfg = await fs.stat(configPath).catch(onError);
     return cfg && cfg.isFile() ? configPath : null;
   }
   if (st.isFile()) {
-    const content = await fs.readFile(gitPath, "utf8").catch(() => "");
-    const match = content.match(/gitdir:\s*(.+)/i);
+    // Read through the opened handle and re-check the type on that handle, so
+    // the content comes from the same file that was checked (CodeQL
+    // js/file-system-race).
+    const content = await readGitPointerFile(gitPath).catch(onError);
+    const match = content?.match(/gitdir:\s*(.+)/i);
     if (!match) return null;
     let gitDir = match[1].trim();
     if (!gitDir) return null;
@@ -5334,26 +5440,26 @@ async function resolveGitConfigPath(rootDir) {
       gitDir = path.resolve(rootDir, gitDir);
     }
     const configPath = path.join(gitDir, "config");
-    const cfg = await fs.stat(configPath).catch(() => null);
+    const cfg = await fs.stat(configPath).catch(onError);
     if (cfg && cfg.isFile()) return configPath;
 
-    const commonDirRaw = await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
-    const commonDirRel = commonDirRaw.trim();
+    const commonDirRaw = await fs.readFile(path.join(gitDir, "commondir"), "utf8").catch(onError);
+    const commonDirRel = commonDirRaw?.trim();
     if (!commonDirRel) return null;
     let commonDir = commonDirRel;
     if (!path.isAbsolute(commonDir)) {
       commonDir = path.resolve(gitDir, commonDir);
     }
     const commonConfigPath = path.join(commonDir, "config");
-    const commonCfg = await fs.stat(commonConfigPath).catch(() => null);
+    const commonCfg = await fs.stat(commonConfigPath).catch(onError);
     return commonCfg && commonCfg.isFile() ? commonConfigPath : null;
   }
   return null;
 }
 
-async function readGitRemoteUrl(configPath) {
-  const raw = await fs.readFile(configPath, "utf8").catch(() => "");
-  if (!raw.trim()) return null;
+async function readGitRemoteUrl(configPath, onError = () => null) {
+  const raw = await fs.readFile(configPath, "utf8").catch(onError);
+  if (!raw?.trim()) return null;
 
   const remotes = new Map();
   let current = null;
@@ -5794,11 +5900,20 @@ function opencodeDbIncrementalPredicate(alias, watermark) {
   return clauses.length > 0 ? ` AND (${clauses.join(" OR ")})` : "";
 }
 
-function buildV1Sql(watermark = null) {
+// The usage sync needs identity, billing and project metadata only. Project
+// inside SQLite so tool payloads never fill the CLI buffer or the JS heap.
+// OpenCode forks have their own discriminators and still request full rows.
+function opencodeUsageData(column) {
+  const fields = ["id", "sessionID", "tokens", "time", "model", "modelID", "modelId", "providerID", "providerId", "provider"];
+  const pairs = fields.map((key) => `'${key}', json_extract(${column}, '$.${key}')`);
+  return `json_object(${pairs.join(", ")}, 'path', json_object('cwd', json_extract(${column}, '$.path.cwd')))`;
+}
+
+function buildV1Sql(watermark = null, usageOnly = false) {
   return (
-    `SELECT rowid AS row_id, id, session_id, time_updated, data FROM message ` +
-    `WHERE json_extract(data, '$.role') = 'assistant'` +
-    `${opencodeDbIncrementalPredicate("", watermark)} ORDER BY time_created ASC`
+    `SELECT rowid AS row_id, id, session_id, time_updated, ${usageOnly ? opencodeUsageData("data") : "data"} AS data FROM message ` +
+    `WHERE 1${opencodeDbIncrementalPredicate("", watermark)} ` +
+    `AND CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'assistant' ORDER BY time_created ASC`
   );
 }
 
@@ -5806,7 +5921,7 @@ function buildV1Sql(watermark = null) {
 // project directory for downstream attribution; when it does not (type B
 // without session_v2, or an exotic fork) the join and directory column are
 // omitted and tokens are counted as-is.
-function buildV2Sql(sessionTable, watermark = null) {
+function buildV2Sql(sessionTable, watermark = null, usageOnly = false) {
   const joinClause = sessionTable
     ? `LEFT JOIN ${sessionTable} s ON s.id = sm.session_id `
     : "";
@@ -5815,7 +5930,7 @@ function buildV2Sql(sessionTable, watermark = null) {
     : "";
   return (
     `SELECT sm.rowid AS row_id, sm.id AS id, sm.session_id AS session_id, sm.time_updated AS time_updated, ` +
-    `${directorySelect}sm.data AS data ` +
+    `${directorySelect}${usageOnly ? `CASE WHEN json_valid(sm.data) THEN ${opencodeUsageData("sm.data")} END` : "sm.data"} AS data ` +
     `FROM session_message sm ${joinClause}` +
     `WHERE sm.type = 'assistant'` +
     `${opencodeDbIncrementalPredicate("sm.", watermark)} ORDER BY sm.time_created ASC`
@@ -5874,7 +5989,7 @@ function isMissingSqliteTableError(error) {
   return messages.some((m) => typeof m === "string" && m.includes("no such table"));
 }
 
-function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage } = {}) {
+function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqliteOptions = {}, { propagateReadFailure = false, includeZeroMessage, usageOnly = false } = {}) {
   if (!dbPath || !fssync.existsSync(dbPath)) return { messages: [], cursor: null };
 
   const identity = opencodeDbIdentity(dbPath);
@@ -5900,8 +6015,11 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
   // by the existing cursor-key + #426 fingerprint dedup in
   // parseOpencodeDbIncremental, so unioning here is safe — the downstream
   // parser collapses identical sessionID|messageID pairs before bucketing.
-  const appendRows = (rows, isV2, out) => {
+  const parseRows = (rows, isV2) => {
+    const out = [];
+    let maxUpdatedAt = 0;
     for (const row of rows) {
+      maxUpdatedAt = Math.max(maxUpdatedAt, Math.floor(Number(row?.time_updated) || 0));
       if (!row || typeof row.data !== "string") continue;
       let data;
       try {
@@ -5932,18 +6050,19 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       }
       out.push(message);
     }
+    return { messages: out, maxUpdatedAt };
   };
 
-  const readGeneration = (sql) => {
+  const readGeneration = (sql, consumeRows) => {
     try {
-      const rows = readSqliteJsonRows(effectiveDbPath, sql, {
+      return readSqliteJsonRows(effectiveDbPath, sql, {
         label: "OpenCode",
         maxBuffer: 50 * 1024 * 1024,
         timeout: 30_000,
         ...sqliteOptions,
+        consumeRows,
         throwOnReadFailure: true,
       });
-      return Array.isArray(rows) ? rows : [];
     } catch (error) {
       // A missing table is the normal "other generation's layout" miss; an
       // unreadable database is not — with propagateReadFailure the session
@@ -5972,7 +6091,7 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       ? normalizeOpencodeDbWatermark(previousCursor?.[isV2 ? "v2" : "v1"])
       : null;
     let forceReplay = false;
-    let lastRows = [];
+    let lastMessages = [];
 
     // Each query uses a separate SQLite reader. Verify the same immutable head
     // row before and after the data query so an in-place database replacement
@@ -5991,21 +6110,18 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
         previousAnchor === previous.anchor
           ? previous
           : null;
-      const rows = readGeneration(sql(watermark));
-      if (!rows) return null;
-      lastRows = rows;
+      const result = readGeneration(sql(watermark), (rows) => parseRows(rows, isV2));
+      if (!result) return null;
+      lastMessages = result.messages;
 
       if (readRowAnchor(table, currentMaxRowId) !== currentAnchor) {
         forceReplay = true;
         continue;
       }
 
-      let maxUpdatedAt = watermark?.maxUpdatedAt || 0;
-      for (const row of rows) {
-        maxUpdatedAt = Math.max(maxUpdatedAt, Math.floor(Number(row?.time_updated) || 0));
-      }
+      const maxUpdatedAt = Math.max(watermark?.maxUpdatedAt || 0, result.maxUpdatedAt);
       return {
-        rows,
+        messages: lastMessages,
         // Advance only to the head whose anchor bracketed this query. Rows
         // appended concurrently may be returned now and harmlessly reread on
         // the next sync; advancing to them would require an unverified anchor.
@@ -6018,7 +6134,7 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
     }
 
     // Keep parsed usage but refuse to advance while the database is unstable.
-    return { rows: lastRows, cursor: null };
+    return { messages: lastMessages, cursor: null };
   };
 
   try {
@@ -6038,10 +6154,10 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
     const v1 = readCursorGeneration({
       table: "message",
       isV2: false,
-      sql: buildV1Sql,
+      sql: (watermark) => buildV1Sql(watermark, usageOnly),
     });
     if (v1) {
-      appendRows(v1.rows, false, out);
+      for (const message of v1.messages) out.push(message);
       nextCursor.v1 = v1.cursor;
     }
 
@@ -6049,10 +6165,10 @@ function readOpencodeDbMessagesIncremental(dbPath, previousCursor = null, sqlite
       const v2 = readCursorGeneration({
         table: "session_message",
         isV2: true,
-        sql: (watermark) => buildV2Sql(probe.sessionTable, watermark),
+        sql: (watermark) => buildV2Sql(probe.sessionTable, watermark, usageOnly),
       });
       if (v2) {
-        appendRows(v2.rows, true, out);
+        for (const message of v2.messages) out.push(message);
         nextCursor.v2 = v2.cursor;
       }
     }
@@ -6455,6 +6571,8 @@ async function parseOpencodeDbIncremental({
   dbMessages,
   dbPath,
   dbCursor,
+  dbCursorKey = null,
+  updateLegacyDbCursor = true,
   cursors,
   queuePath,
   projectQueuePath,
@@ -6526,6 +6644,21 @@ async function parseOpencodeDbIncremental({
 
     // Skip messages already indexed (from prior JSON-file parsing or previous DB sync)
     const prev = messageIndex[messageKey];
+    const entryUpdatedAt =
+      Number.isFinite(Number(entry?.timeUpdated)) && Number(entry.timeUpdated) > 0
+        ? Math.floor(Number(entry.timeUpdated))
+        : 0;
+    const prevSourceUpdatedAt = Number(prev?.sourceUpdatedAt);
+    if (
+      prev &&
+      Number.isFinite(prevSourceUpdatedAt) &&
+      prevSourceUpdatedAt > 0 &&
+      entryUpdatedAt > 0 &&
+      entryUpdatedAt < Math.floor(prevSourceUpdatedAt)
+    ) {
+      messagesProcessed += 1;
+      continue;
+    }
     const lastTotals = prev && typeof prev.lastTotals === "object" ? prev.lastTotals : null;
 
     const currentTotals = normalizeOpencodeTokens(msg?.tokens);
@@ -6575,6 +6708,7 @@ async function parseOpencodeDbIncremental({
         totals: currentTotals,
         fingerprint,
         dedupedForkCopy: true,
+        sourceUpdatedAt: entryUpdatedAt,
       });
       messagesProcessed += 1;
       continue;
@@ -6634,6 +6768,7 @@ async function parseOpencodeDbIncremental({
         fingerprint,
         attribution: prev?.attribution ? attribution : null,
         dedupedForkCopy: false,
+        sourceUpdatedAt: entryUpdatedAt,
       });
       messagesProcessed += 1;
       if (cb) {
@@ -6688,6 +6823,7 @@ async function parseOpencodeDbIncremental({
       fingerprint,
       attribution,
       dedupedForkCopy: false,
+      sourceUpdatedAt: entryUpdatedAt,
     });
     messagesProcessed += 1;
     if (delta && !isAllZeroUsage(delta)) eventsAggregated += 1;
@@ -6709,7 +6845,19 @@ async function parseOpencodeDbIncremental({
     : 0;
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
-  if (dbCursor && typeof dbCursor === "object") opencodeState.dbCursor = dbCursor;
+  if (dbCursor && typeof dbCursor === "object") {
+    if (typeof dbCursorKey === "string" && dbCursorKey.length > 0) {
+      opencodeState.dbCursors = {
+        ...(opencodeState.dbCursors && typeof opencodeState.dbCursors === "object"
+          ? opencodeState.dbCursors
+          : {}),
+        [dbCursorKey]: dbCursor,
+      };
+      if (updateLegacyDbCursor) opencodeState.dbCursor = dbCursor;
+    } else {
+      opencodeState.dbCursor = dbCursor;
+    }
+  }
   opencodeState.updatedAt = new Date().toISOString();
   cursors[cursorNamespace] = opencodeState;
   if (projectState) {
@@ -6990,8 +7138,15 @@ async function parseQoderDbIncremental({
           publicRepoResolver,
           projectState,
         });
-        projectKey = context?.projectKey || null;
-        projectRef = context?.projectRef || null;
+        if (context?.configError && previous) {
+          // Inconclusive lookup: keep the row's previous project attribution
+          // instead of retracting its project contribution (#1242).
+          projectKey = previous.projectKey || null;
+          projectRef = previous.projectRef || null;
+        } else {
+          projectKey = context?.projectKey || null;
+          projectRef = context?.projectRef || null;
+        }
       }
     }
 
@@ -7128,7 +7283,85 @@ async function parseQoderDbIncremental({
 // cursor namespaces (qoder vs qoderNew) via disjoint messageKey prefixes
 // (row: vs jsonl:) but upload under the same source="qoder".
 
-function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {} } = {}) {
+// existsSync() cannot tell a missing path from one that exists but cannot be
+// accessed. Callers that must not silently drop a WSL root use this instead.
+function probePathAccess(p, statSync = fssync.statSync) {
+  try {
+    statSync(p);
+    return { exists: true, unreadable: false, code: null };
+  } catch (e) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return { exists: false, unreadable: false, code: e.code };
+    return { exists: true, unreadable: true, code: e?.code || null };
+  }
+}
+
+// Returns { projects, incomplete, code }:
+// - projects: the WSL projects dir to use, or null to fall back to native.
+// - incomplete: WSL discovery failed or the WSL install could not be read, so
+//   the caller must treat the scan as partial instead of a native snapshot.
+function resolveQoderWslProjectsDir(providerDir, env, deps, nativeProjects) {
+  if (!wsl.shouldProbeWsl(env)) return { projects: null };
+  const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
+  const unreadableHomes = [];
+  let wslRoot = null;
+  let discoveryError = null;
+  try {
+    // strict: a failed distro enumeration or whoami (e.g. EACCES) throws
+    // instead of looking like "no WSL install" (#1242).
+    wslRoot = discoverWslHome(providerDir, {
+      ...deps, env, strict: true,
+      existsSync(candidate) {
+        const probe = probePathAccess(candidate, deps.statSync);
+        // An unreadable alias (\\wsl$) must not hide the readable alternate
+        // spelling (\\wsl.localhost) of the same distro home.
+        if (probe.unreadable) {
+          unreadableHomes.push({ candidate, code: probe.code });
+          return false;
+        }
+        return probe.exists;
+      },
+    });
+  } catch (e) {
+    discoveryError = e;
+  }
+  const mode = wsl.getWslMode(env);
+  const nativeAllowed = wsl.shouldProbeNative(env);
+  const nativeProbe = nativeAllowed ? probePathAccess(nativeProjects, deps.statSync) : { exists: false };
+  const preferNative = mode === "native-first" && nativeProbe.exists;
+
+  if (discoveryError) {
+    if (preferNative) return { projects: null };
+    return { projects: null, incomplete: true, code: discoveryError?.code || null };
+  }
+  if (wslRoot) {
+    if (preferNative) return { projects: null };
+    // A second UNC alias covers the same home. Another distro does not.
+    const homeKey = (p) => p.toLowerCase().replace(/^\\\\wsl(?:\$|\.localhost)\\/, "");
+    const missed = unreadableHomes.find(({ candidate }) => homeKey(candidate) !== homeKey(wslRoot));
+    if (missed) return { projects: path.join(missed.candidate, "projects"), incomplete: true, code: missed.code };
+    const projects = path.join(wslRoot, "projects");
+    const probe = probePathAccess(projects, deps.statSync);
+    if (!probe.exists) return { projects: null };
+    return probe.unreadable ? { projects, incomplete: true, code: probe.code } : { projects };
+  }
+  if (unreadableHomes.length > 0) {
+    if (preferNative) return { projects: null };
+    const { candidate, code } = unreadableHomes[0];
+    return { projects: path.join(candidate, "projects"), incomplete: true, code };
+  }
+  return { projects: null };
+}
+
+function applyQoderWslResolution(providerDir, { home, env, deps, unreadable }) {
+  const nativeProjects = path.join(home, providerDir, "projects");
+  const resolved = resolveQoderWslProjectsDir(providerDir, env, deps, nativeProjects);
+  if (resolved.incomplete && Array.isArray(unreadable)) {
+    unreadable.push({ path: resolved.projects || nativeProjects, code: resolved.code || null });
+  }
+  return resolved.projects || nativeProjects;
+}
+
+function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {}, unreadable = null } = {}) {
   const override = typeof env.QODER_PROJECTS_DIR === "string" && env.QODER_PROJECTS_DIR.trim()
     ? path.resolve(env.QODER_PROJECTS_DIR.trim())
     : null;
@@ -7137,17 +7370,12 @@ function resolveQoderProjectsDir({ home = os.homedir(), env = process.env, platf
   // projects dir is always ~/.qoder regardless of QODER_HOME.
   // On Windows also probe WSL distro home (same pattern as other providers).
   if (platform === "win32" && !env.QODER_PROJECTS_DIR) {
-    const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
-    const wslRoot = wsl.shouldProbeWsl(env) ? discoverWslHome(".qoder", { ...deps, env }) : null;
-    if (wslRoot) {
-      const wslProjects = path.join(wslRoot, "projects");
-      if ((deps.existsSync || fssync.existsSync)(wslProjects)) return wslProjects;
-    }
+    return applyQoderWslResolution(".qoder", { home, env, deps, unreadable });
   }
   return path.join(home, ".qoder", "projects");
 }
 
-function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {} } = {}) {
+function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, platform = process.platform, deps = {}, unreadable = null } = {}) {
   const override = typeof env.QODER_CN_PROJECTS_DIR === "string" && env.QODER_CN_PROJECTS_DIR.trim()
     ? path.resolve(env.QODER_CN_PROJECTS_DIR.trim())
     : null;
@@ -7159,21 +7387,40 @@ function resolveQoderCnProjectsDir({ home = os.homedir(), env = process.env, pla
   // so new-version CN JSONL usage was silently never parsed (and on
   // international-only installs would have double-counted under qoder-cn).
   if (platform === "win32" && !env.QODER_CN_PROJECTS_DIR) {
-    const discoverWslHome = deps.discoverWslHome || wsl.discoverWslHome;
-    const wslRoot = wsl.shouldProbeWsl(env) ? discoverWslHome(".qoder-cn", { ...deps, env }) : null;
-    if (wslRoot) {
-      const wslProjects = path.join(wslRoot, "projects");
-      if ((deps.existsSync || fssync.existsSync)(wslProjects)) return wslProjects;
-    }
+    return applyQoderWslResolution(".qoder-cn", { home, env, deps, unreadable });
   }
   return path.join(home, ".qoder-cn", "projects");
 }
 
-async function listQoderNewSessionFiles(projectsDir) {
+async function listQoderNewSessionFiles(projectsDir, { unreadable = null } = {}) {
   const out = [];
-  if (!projectsDir || !fssync.existsSync(projectsDir)) return out;
+  // existsSync() is also false when the directory exists but cannot be
+  // accessed, so probe with stat to tell "absent" from "unreadable" (#1242).
+  if (!projectsDir) return out;
+  try {
+    await fs.stat(projectsDir);
+  } catch (e) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && Array.isArray(unreadable)) {
+      unreadable.push({ path: projectsDir, code: e?.code || null });
+    }
+    return out;
+  }
   async function walk(dir) {
-    const entries = await safeReadDir(dir);
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      // A directory that vanished between checks is simply gone; any other
+      // failure (EPERM/EACCES from macOS privacy controls, EIO) means the
+      // listing is partial, so callers must not treat it as a full snapshot.
+      // readdir({ withFileTypes: true }) can also reject with ENOENT when a
+      // single entry disappears while Node lstats it, so only an ENOENT whose
+      // path is this directory itself counts as "directory deleted".
+      const dirGone = (e?.code === "ENOENT" || e?.code === "ENOTDIR")
+        && (typeof e?.path !== "string" || path.resolve(e.path) === path.resolve(dir));
+      if (!dirGone && Array.isArray(unreadable)) unreadable.push({ path: dir, code: e?.code || null });
+      return;
+    }
     for (const e of entries) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) {
@@ -7226,13 +7473,14 @@ function qoderRuntimeSessionId(record) {
 // Assistant rows that only say "auto" inherit the latest config at or before
 // their timestamp (#1092). A later config in the same session must not rewrite
 // earlier turns, and a session that really selected Auto stays "auto".
-function collectQoderRuntimeModels(files) {
+function collectQoderRuntimeModels(files, unreadable = null) {
   const bySession = new Map();
   for (const filePath of files) {
     let raw;
     try {
       raw = fssync.readFileSync(filePath, "utf8");
-    } catch (_e) {
+    } catch (e) {
+      if (e?.code !== "ENOENT" && Array.isArray(unreadable)) unreadable.push({ path: filePath, code: e?.code || null });
       continue;
     }
     const lines = raw.split("\n");
@@ -7398,6 +7646,45 @@ function qoderRowCountsAsUsage(totals) {
   return (totals?.total_tokens || 0) > 0 || (totals?.conversation_count || 0) > 0;
 }
 
+// Legacy JSONL keys can sit either at the top level of the legacy cursor or,
+// on multi-install Windows setups, inside its `native` / `wsl` install
+// namespaces. Collect every container that may hold them (#1242).
+function legacyQoderCursorContainers(legacyCursor) {
+  if (!legacyCursor || typeof legacyCursor !== "object") return [];
+  const out = [[legacyCursor, null]];
+  for (const key of ["native", "wsl"]) {
+    const ns = legacyCursor[key];
+    if (ns && typeof ns === "object") out.push([ns, key]);
+  }
+  return out;
+}
+
+function migrateLegacyQoderJsonlKeys(cursors, legacyName, newName) {
+  if (!cursors?.[legacyName]) return false;
+  // Merge legacy JSONL keys the new namespace does not have yet; on a
+  // collision the new namespace's entry wins.
+  const existing = cursors?.[newName] && typeof cursors[newName] === "object"
+    ? normalizeQoderState(cursors[newName])
+    : null;
+  const migrated = {};
+  for (const [container, install] of legacyQoderCursorContainers(cursors[legacyName])) {
+    const state = normalizeQoderState(container);
+    for (const [k, v] of Object.entries(state.messages)) {
+      if (!k.startsWith("jsonl:")) continue;
+      if (!(k in migrated)) migrated[k] = install ? { ...v, install } : v;
+      delete state.messages[k];
+    }
+  }
+  if (Object.keys(migrated).length > 0) {
+    cursors[newName] = {
+      messages: { ...migrated, ...(existing ? existing.messages : {}) },
+      updatedAt: (existing && existing.updatedAt) || new Date().toISOString(),
+    };
+    return true;
+  }
+  return false;
+}
+
 async function parseQoderNewIncremental({
   sessionFiles,
   cursors,
@@ -7407,36 +7694,18 @@ async function parseQoderNewIncremental({
   sourceKey = "qoder",
   cursorKey = "qoderNew",
   publicRepoResolver,
+  listingUnreadable = null,
 } = {}) {
   await ensureDir(path.dirname(queuePath));
   const files = Array.isArray(sessionFiles) ? sessionFiles : [];
   // One-time migration: pre-#549 stored JSONL keys under the legacy "qoder"
   // cursor (same namespace as SQLite). Move them to the new isolated namespace
   // so history is not double-counted and legacy multi-install state is preserved.
-  if (cursorKey === "qoderNew" && cursors?.qoder && !cursors?.qoderNew) {
-    const legacy = normalizeQoderState(cursors.qoder);
-    const jsonlEntries = Object.entries(legacy.messages).filter(([k]) => k.startsWith("jsonl:"));
-    if (jsonlEntries.length > 0) {
-      const migrated = {};
-      for (const [k, v] of jsonlEntries) {
-        migrated[k] = v;
-        delete legacy.messages[k];
-      }
-      cursors.qoderNew = { messages: migrated, updatedAt: legacy.updatedAt || new Date().toISOString() };
-    }
-  }
-  if (cursorKey === "qoderCnNew" && cursors?.["qoder-cn"] && !cursors?.["qoderCnNew"]) {
-    const legacy = normalizeQoderState(cursors["qoder-cn"]);
-    const jsonlEntries = Object.entries(legacy.messages).filter(([k]) => k.startsWith("jsonl:"));
-    if (jsonlEntries.length > 0) {
-      const migrated = {};
-      for (const [k, v] of jsonlEntries) {
-        migrated[k] = v;
-        delete legacy.messages[k];
-      }
-      cursors["qoderCnNew"] = { messages: migrated, updatedAt: legacy.updatedAt || new Date().toISOString() };
-    }
-  }
+  if (cursorKey === "qoderNew") migrateLegacyQoderJsonlKeys(cursors, "qoder", "qoderNew");
+  if (cursorKey === "qoderCnNew") migrateLegacyQoderJsonlKeys(cursors, "qoder-cn", "qoderCnNew");
+  const hadCursorNamespace = Boolean(
+    cursors?.[cursorKey] && typeof cursors[cursorKey] === "object",
+  );
   const hourlyState = normalizeHourlyState(cursors?.hourly);
   const qoderState = normalizeQoderState(cursors?.[cursorKey]);
   const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
@@ -7446,7 +7715,12 @@ async function parseQoderNewIncremental({
   const publicRepoCache = projectEnabled ? new Map() : null;
   const touchedBuckets = new Set();
   const cb = typeof onProgress === "function" ? onProgress : null;
-  const runtimeModels = collectQoderRuntimeModels(files);
+  // Files/directories that exist but could not be read (e.g. EPERM from the
+  // macOS provenance sandbox on the embedded Node, #1242). When non-empty the
+  // scan below is partial: previously recorded messages missing from it were
+  // not deleted, they were unreadable, so they must be kept as-is.
+  const unreadableFiles = Array.isArray(listingUnreadable) ? [...listingUnreadable] : [];
+  const runtimeModels = collectQoderRuntimeModels(files, unreadableFiles);
 
   // Build current snapshot from all JSONL files
   const currentByKey = new Map();
@@ -7456,7 +7730,8 @@ async function parseQoderNewIncremental({
     let raw;
     try {
       raw = await fs.readFile(filePath, "utf8");
-    } catch (_e) {
+    } catch (e) {
+      if (e?.code !== "ENOENT") unreadableFiles.push({ path: filePath, code: e?.code || null });
       continue;
     }
     // Separator-agnostic: WSL installs are walked over \\wsl$ UNC paths where
@@ -7534,6 +7809,11 @@ async function parseQoderNewIncremental({
             publicRepoResolver,
             projectState,
           });
+          if (context?.configError) {
+            const { path: configPath, code } = context.configError;
+            unreadableFiles.push({ path: configPath || startDir, code });
+            break;
+          }
           projectKey = context?.projectKey || null;
           projectRef = context?.projectRef || null;
         }
@@ -7572,17 +7852,30 @@ async function parseQoderNewIncremental({
   let messagesProcessed = currentByKey.size;
   let eventsAggregated = 0;
 
+  // A partial scan cannot tell "deleted" from "unreadable", and a missing
+  // runtime-config in an unreadable file could re-attribute "auto" rows, so
+  // keep every previously recorded message untouched, and do not admit new
+  // keys either (see below) (#1242).
+  const snapshotIncomplete = unreadableFiles.length > 0;
+  const install = wsl.wslUncRoot(files[0]) ? "wsl" : "native";
+
   // Subtract contributions that disappeared or changed
   for (const [key, prev] of Object.entries(qoderState.messages)) {
     if (!key.startsWith("jsonl:")) continue;
+    if (snapshotIncomplete) continue;
     const cur = currentByKey.get(key);
+    // A complete snapshot covers only the selected installation.
+    if (!cur && prev.install && prev.install !== install) continue;
     const unchanged = cur
       && totalsKey(prev.totals) === totalsKey(cur.totals)
       && prev.bucketStart === cur.bucketStart
       && prev.model === cur.model
       && (prev.projectKey || null) === (cur.projectKey || null)
       && (prev.totals?.total_cost_usd || 0) === (cur.totals.total_cost_usd || 0);
-    if (unchanged) continue;
+    if (unchanged) {
+      if (prev.install || process.platform === "win32") prev.install = install;
+      continue;
+    }
     if (prev.totals && prev.bucketStart && prev.model && qoderRowCountsAsUsage(prev.totals)) {
       const oldBucket = getHourlyBucket(hourlyState, sourceKey, prev.model, prev.bucketStart);
       subtractTotals(oldBucket.totals, prev.totals);
@@ -7607,6 +7900,7 @@ async function parseQoderNewIncremental({
         }
       }
       qoderState.messages[key] = {
+        ...(process.platform === "win32" ? { install } : {}),
         totals: cur.totals,
         conversationCount: cur.totals.conversation_count,
         bucketStart: cur.bucketStart,
@@ -7622,9 +7916,13 @@ async function parseQoderNewIncremental({
     }
   }
 
-  // Add brand-new keys
+  // Add brand-new keys. Not during a partial scan: a record without ids is
+  // keyed by file path + line number, so inserting a line above it (or a
+  // legacy key stored without the line suffix) yields a new key for an
+  // already-counted row, and admitting it would double-count (#1242).
   for (const [key, cur] of currentByKey.entries()) {
     if (qoderState.messages[key]) continue;
+    if (snapshotIncomplete) break;
     if (qoderRowCountsAsUsage(cur.totals)) {
       const bucket = getHourlyBucket(hourlyState, sourceKey, cur.model, cur.bucketStart);
       addTotals(bucket.totals, cur.totals);
@@ -7638,6 +7936,7 @@ async function parseQoderNewIncremental({
       }
     }
     qoderState.messages[key] = {
+      ...(process.platform === "win32" ? { install } : {}),
       totals: cur.totals,
       conversationCount: cur.totals.conversation_count,
       bucketStart: cur.bucketStart,
@@ -7657,12 +7956,35 @@ async function parseQoderNewIncremental({
   hourlyState.updatedAt = updatedAt;
   qoderState.updatedAt = updatedAt;
   cursors.hourly = hourlyState;
-  cursors[cursorKey] = qoderState;
+  // A partial scan that recorded nothing must not create an empty cursor
+  // namespace: legacy JSONL keys parked under an install namespace
+  // (qoder.native / qoder.wsl) would then never migrate, and once flattened
+  // the same rows would be booked again (#1242).
+  const skipEmptyNamespace = snapshotIncomplete
+    && !hadCursorNamespace
+    && Object.keys(qoderState.messages).length === 0;
+  if (!skipEmptyNamespace) cursors[cursorKey] = qoderState;
+  // Same for project metadata: while reading rows, project resolution records
+  // each project's status, and an unreadable .git/config reads as "blocked",
+  // which schedules a purge of that project's rows. A partial scan keeps the
+  // previously recorded project attribution, so it must not publish that.
+  // Project status changes recorded during this scan are conclusive: an
+  // unreadable .git/config returns configError before recordProjectMeta, and
+  // marks the scan partial. So publish them even when transcripts were
+  // unreadable; otherwise a stale purge_pending from an earlier sync would
+  // still erase a project that this scan verified (#1242).
   if (projectState) {
     projectState.updatedAt = updatedAt;
     cursors.projectHourly = projectState;
   }
-  return { messagesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
+  return {
+    messagesProcessed,
+    eventsAggregated,
+    bucketsQueued,
+    projectBucketsQueued,
+    unreadableFiles: new Set(unreadableFiles.map((u) => u.path)).size,
+    unreadableCode: unreadableFiles[0]?.code || null,
+  };
 }
 
 // ── Claude Science (Anthropic's local research workbench, issue #246) ──
@@ -8074,6 +8396,14 @@ function mergeCursorGrokBotUsage(csv, events) {
     .concat([...replacements.values()].flat());
 }
 
+// First half-hour bucket that starts at or after `ms`: a bucket that began
+// before the fetched range was only partly fetched and must not be rebuilt.
+function cursorBillingWindowStart(ms) {
+  const floor = toUtcHalfHourStart(ms);
+  if (!floor) return null;
+  return Date.parse(floor) === ms ? floor : new Date(Date.parse(floor) + 30 * 60 * 1000).toISOString();
+}
+
 /**
  * Incremental parser for Cursor usage data fetched via API.
  *
@@ -8081,6 +8411,15 @@ function mergeCursorGrokBotUsage(csv, events) {
  * CSV records from cursor-config.js and aggregates them into 30-min buckets.
  *
  * Incremental state is tracked in `cursors.cursorApi.lastRecordTimestamp`.
+ *
+ * `grokBotBilling` ({ records, sinceMs, untilMs }) carries Grok Bot usage read
+ * from Cursor's billing items for that range. The first fetch that finds any
+ * Grok Bot item hands Grok Bot over to the billing items from the start of its
+ * range (`cursors.cursorApi.grokBotBillingFrom`): from then on, Grok Bot rows
+ * in the CSV export or the usage-event RPC at or after that point are ignored,
+ * and every fetched range rebuilds its Grok Bot buckets from the billing items
+ * alone. Retract older export-only buckets during hand-over, but do not
+ * retract established billing history on a later empty or sparse read.
  */
 async function parseCursorApiIncremental({
   records,
@@ -8089,6 +8428,7 @@ async function parseCursorApiIncremental({
   onProgress,
   source,
   grokBotRecords = [],
+  grokBotBilling = null,
 }) {
   await ensureDir(path.dirname(queuePath));
   const defaultSource = normalizeSourceInput(source) || "cursor";
@@ -8105,7 +8445,47 @@ async function parseCursorApiIncremental({
   const { normalizeCursorUsage, isCursorGrokBot } = require("./cursor-config");
   const previousBotTotals = new Map();
   const csvRecords = records;
-  records = mergeCursorGrokBotUsage(csvRecords, grokBotRecords);
+  const billing = grokBotBilling && Array.isArray(grokBotBilling.records) &&
+    Number.isFinite(grokBotBilling.sinceMs) && Number.isFinite(grokBotBilling.untilMs) &&
+    grokBotBilling.sinceMs < grokBotBilling.untilMs
+    ? grokBotBilling : null;
+  let billingFrom = cursors?.cursorApi?.grokBotBillingFrom || null;
+  if (billing && !billingFrom && billing.records.length > 0) {
+    billingFrom = cursorBillingWindowStart(billing.sinceMs);
+  }
+  const ownedByBilling = record => Boolean(billingFrom) && isCursorGrokBot(record?.model) &&
+    String(toUtcHalfHourStart(record.date) || "") >= billingFrom;
+  records = mergeCursorGrokBotUsage(
+    billingFrom ? csvRecords.filter(record => !ownedByBilling(record)) : csvRecords,
+    billingFrom ? grokBotRecords.filter(record => !ownedByBilling(record)) : grokBotRecords,
+  );
+
+  if (billing && billingFrom && billing.records.length) {
+    const fetchedStart = cursorBillingWindowStart(billing.sinceMs);
+    const windowStart = fetchedStart > billingFrom ? fetchedStart : billingFrom;
+    const windowStartMs = Date.parse(windowStart);
+    const billed = billing.records.filter(record => {
+      const ms = Date.parse(record?.date);
+      return Number.isFinite(ms) && ms >= windowStartMs && ms < billing.untilMs;
+    });
+    // A 90-day backfill spans several independent API windows. An empty
+    // older window is not proof that its historical CSV usage was zero.
+    const handover = !cursors?.cursorApi?.grokBotBillingFrom;
+    const coverage = hour => handover ? hour.slice(0, 10) : hour;
+    const replacements = new Set(billed.map(record => coverage(toUtcHalfHourStart(record.date))));
+    const windowEnd = new Date(billing.untilMs).toISOString();
+    for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
+      const parsed = parseBucketKey(key);
+      if ((normalizeSourceInput(parsed.source) || DEFAULT_SOURCE) !== defaultSource) continue;
+      if (!isCursorGrokBot(parsed.model) || !bucket?.totals) continue;
+      if (!parsed.hourStart || parsed.hourStart < windowStart || parsed.hourStart >= windowEnd) continue;
+      if (!replacements.has(coverage(parsed.hourStart))) continue;
+      previousBotTotals.set(key, bucket.totals);
+      bucket.totals = initTotals();
+      touchedBuckets.add(key);
+    }
+    records = records.concat(billed);
+  }
   const total = records.length;
 
   if (csvRecords.length > 0) {
@@ -8203,6 +8583,7 @@ async function parseCursorApiIncremental({
   if (latestTs && latestTs !== lastTs) {
     cursors.cursorApi.lastRecordTimestamp = latestTs;
   }
+  if (billing && billingFrom) cursors.cursorApi.grokBotBillingFrom = billingFrom;
   cursors.cursorApi.updatedAt = new Date().toISOString();
 
   return { recordsProcessed: total, eventsAggregated, bucketsQueued };
@@ -15273,6 +15654,85 @@ async function parseUnslothIncremental({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Usage ledgers written by TokenTracker itself for runtimes that keep no
+// history: Ollama (proxy, src/lib/ollama-proxy.js -> ollama-usage.jsonl) and
+// MLX-LM (Python hook, src/lib/mlx-hook.js -> mlx-usage.jsonl).
+//
+// Append-only, one line per response: { at, model, input_tokens,
+// output_tokens, endpoint }. Cursor = byte offset + inode; a replaced or
+// truncated file restarts at 0.
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function parseUsageLedgerIncremental({ source, ledgerPath, cursors, queuePath, onProgress } = {}) {
+  await ensureDir(path.dirname(queuePath));
+  const prior = cursors[source] && typeof cursors[source] === "object" ? cursors[source] : {};
+  let stat = null;
+  try {
+    stat = fssync.statSync(ledgerPath);
+  } catch (_e) {}
+  if (!stat) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const sameFile = prior.inode === stat.ino && Number(prior.offset) <= stat.size;
+  const start = sameFile ? Number(prior.offset) || 0 : 0;
+  if (start >= stat.size) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+
+  const fd = fssync.openSync(ledgerPath, "r");
+  let text;
+  try {
+    const buffer = Buffer.alloc(stat.size - start);
+    fssync.readSync(fd, buffer, 0, buffer.length, start);
+    text = buffer.toString("utf8");
+  } finally {
+    fssync.closeSync(fd);
+  }
+  // Only consume complete lines; a line still being appended waits for next sync.
+  const lastNewline = text.lastIndexOf("\n");
+  if (lastNewline < 0) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const consumed = Buffer.byteLength(text.slice(0, lastNewline + 1), "utf8");
+  const lines = text.slice(0, lastNewline).split("\n");
+
+  // Work on a copy: if the queue write below fails, the live cursor state must
+  // not keep totals whose ledger lines will be read again on the next sync.
+  const hourlyState = normalizeHourlyState(cursors?.hourly ? structuredClone(cursors.hourly) : cursors?.hourly);
+  const touchedBuckets = new Set();
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+  for (let index = 0; index < lines.length; index++) {
+    recordsProcessed += 1;
+    let row = null;
+    try {
+      row = JSON.parse(lines[index]);
+    } catch (_e) {}
+    const totals = row ? normalizeLocalStudioTokens(row) : null;
+    const bucketStart = row && typeof row.at === "string" ? toUtcHalfHourStart(row.at) : null;
+    const model = row && typeof row.model === "string" ? row.model.trim() : "";
+    if (totals && bucketStart && model) {
+      addTotals(getHourlyBucket(hourlyState, source, model, bucketStart).totals, totals);
+      touchedBuckets.add(bucketKey(source, model, bucketStart));
+      eventsAggregated += 1;
+    }
+    if (cb) {
+      cb({ index: index + 1, total: lines.length, recordsProcessed, eventsAggregated, bucketsQueued: touchedBuckets.size });
+    }
+  }
+
+  const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
+  const updatedAt = new Date().toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors[source] = { inode: stat.ino, offset: start + consumed, updatedAt };
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+
+function parseOllamaIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "ollama" });
+}
+
+function parseMlxIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "mlx" });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AnythingLLM Desktop (Mintplex Labs)
 //
 // Data: SQLite at
@@ -16889,6 +17349,11 @@ async function parseDroidIncremental({
             projectState,
           })
         : null;
+      if (projectContext?.configError && projectSessionTotals[sessionId]) {
+        // Inconclusive lookup: keep the previous project baseline and retry
+        // later, otherwise recovery would re-add the whole cumulative (#1242).
+        continue;
+      }
       const projectRef = projectContext?.projectRef || null;
       const projectKey = projectContext?.projectKey || null;
       const projectFileContext = buildProjectFileContext(projectContext);
@@ -22717,6 +23182,7 @@ function resolveAntigravityBrainDirs(geminiHome) {
     path.join(geminiHome, "antigravity-ide", "brain"),
     path.join(geminiHome, "antigravity-insiders", "brain"),
     path.join(geminiHome, "antigravity-cli", "brain"),
+    path.join(geminiHome, "antigravity-acp", "brain"),
   ];
 }
 
@@ -22750,7 +23216,7 @@ async function listAntigravitySessionFilesWithStatus(brainDir, knownFiles = null
   const dbDir = path.join(path.dirname(brainDir), "conversations");
   const [transcripts, databases] = await Promise.all([
     list(brainDir, (filePath) => antigravityPathWithin(filePath, brainDir)),
-    list(dbDir, () => false),
+    list(dbDir, (filePath) => antigravityPathWithin(filePath, dbDir)),
   ]);
   const sessionIds = new Set(
     databases.filter((entry) => entry.isFile() && entry.name.endsWith(".db"))
@@ -22818,8 +23284,43 @@ const ANTIGRAVITY_CURSOR_VERSION = 2;
 // Bump when extractAntigravityGenInfo starts reading records it used to
 // discard. Kept apart from the cursor version: a cursor-version mismatch routes
 // to the legacy migration, which treats the cursor as having no per-file ledger.
-const ANTIGRAVITY_EXTRACTOR_REVISION = 2;
+const ANTIGRAVITY_EXTRACTOR_REVISION = 3;
 const ANTIGRAVITY_MAX_CONTRIBUTIONS = 4096;
+
+function antigravityPlannerSteps(buffer) {
+  const steps = new Set();
+  if (!Buffer.isBuffer(buffer)) return steps;
+  for (const line of buffer.toString("utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const event = JSON.parse(trimmed);
+      if (event?.type === "PLANNER_RESPONSE" && Number.isFinite(event.step_index) &&
+          event.created_at && toUtcHalfHourStart(event.created_at)) steps.add(event.step_index);
+    } catch {
+      // A truncated final line is the cursor boundary, not the end of the file.
+      // Only a complete line that fails to parse ends the readable prefix.
+      if (line.endsWith("\n") || line.endsWith("\r")) break;
+    }
+  }
+  return steps;
+}
+
+// True when an append now covers a generation the previous pass billed from the
+// sibling database. A new planner step that was never supplemented stays incremental.
+function antigravityCoverageChanged(buffer, previous, dbPath) {
+  const supplemented = new Set(Array.isArray(previous?.supplementedSteps) ? previous.supplementedSteps : []);
+  if (!Buffer.isBuffer(buffer) || !previous || !(Number(previous.size) >= 0) || !dbPath || supplemented.size === 0) {
+    return false;
+  }
+  const before = antigravityPlannerSteps(buffer.subarray(0, Number(previous.size)));
+  // The appended planner step sits past the stored cursor, so the whole readable
+  // prefix is compared, not only the lines the previous pass billed.
+  for (const step of antigravityPlannerSteps(buffer)) {
+    if (!before.has(step) && supplemented.has(step)) return true;
+  }
+  return false;
+}
 
 function hashAntigravityTranscript(buffer) {
   if (!Buffer.isBuffer(buffer)) return null;
@@ -22838,6 +23339,7 @@ function antigravityTranscriptPrefixMatches(buffer, previous) {
 }
 
 async function findAntigravityTranscript(filePath) {
+  if (filePath.endsWith(".db")) return null;
   const candidates = [filePath];
   if (resolveAntigravityDbPath(filePath) && path.basename(filePath) === "transcript.jsonl") {
     candidates.push(path.join(path.dirname(filePath), "transcript_full.jsonl"));
@@ -22998,19 +23500,24 @@ function resetAntigravityBucketsForRebuild({
   }
 }
 
-async function parseAntigravityIncremental({
-  sessionFiles,
-  cursors,
-  queuePath,
-  projectQueuePath,
-  onProgress,
-  source,
-  publicRepoResolver,
-  // Source-wide rebuilds may retract sessions absent from sessionFiles. Only
-  // permit that when discovery explicitly completed; direct parser callers
-  // retain the historical complete-inventory default for compatibility.
-  inventoryComplete = true,
-}) {
+async function parseAntigravityIncremental(options) {
+  return parseAntigravityIncrementalPass(options);
+}
+
+async function parseAntigravityIncrementalPass(options, rebuildSource = false) {
+  const {
+    sessionFiles,
+    cursors,
+    queuePath,
+    projectQueuePath,
+    onProgress,
+    source,
+    publicRepoResolver,
+    // Source-wide rebuilds may retract sessions absent from sessionFiles. Only
+    // permit that when discovery explicitly completed; direct parser callers
+    // retain the historical complete-inventory default for compatibility.
+    inventoryComplete = true,
+  } = options;
   await ensureDir(path.dirname(queuePath));
   let filesProcessed = 0;
   let eventsAggregated = 0;
@@ -23064,9 +23571,30 @@ async function parseAntigravityIncremental({
       .map((entry) => (typeof entry === "string" ? entry : entry?.path))
       .filter(Boolean),
   );
+  // A CLI cascade can gain (or lose) a brain transcript after its native db
+  // was already synced. Move the ledger to the discovered representation so
+  // reconciliation retracts its old contribution instead of billing it twice.
+  const aliasesByDb = new Map();
+  for (const previousPath of Object.keys(fileCursors)) {
+    if (liveFilePaths.has(previousPath)) continue;
+    const db = resolveAntigravityDbPath(previousPath);
+    if (!db) continue;
+    if (!aliasesByDb.has(db)) aliasesByDb.set(db, []);
+    aliasesByDb.get(db).push(previousPath);
+  }
+  for (const filePath of liveFilePaths) {
+    if (fileCursors[filePath]) continue;
+    const dbPath = resolveAntigravityDbPath(filePath);
+    if (!dbPath) continue;
+    const aliases = aliasesByDb.get(dbPath) || [];
+    if (aliases.length === 1) {
+      fileCursors[filePath] = fileCursors[aliases[0]];
+      delete fileCursors[aliases[0]];
+    }
+  }
   const incompleteContributionPaths = new Set();
   const deferredIncompletePaths = new Set();
-  let needsFullRebuild = false;
+  let needsFullRebuild = rebuildSource;
   for (const [filePath, prev] of Object.entries(fileCursors)) {
     if (!resolveAntigravityDbPath(filePath) || !prev) {
       continue;
@@ -23107,17 +23635,17 @@ async function parseAntigravityIncremental({
         if (needsFullRebuild) break;
         continue;
       }
-      const prev = cursors.files[filePath];
+      const prev = fileCursors[filePath];
       const transcript = await findAntigravityTranscript(filePath);
       const st = transcript?.stat;
       const dbPath = resolveAntigravityDbPath(filePath);
       const dbIdentity = await statAntigravityDatabase(dbPath);
       const sameInode = prev.inode === (st?.ino || 0);
-      const bytes = await readAntigravityTranscriptBytes(transcript);
+      const transcriptBytes = await readAntigravityTranscriptBytes(transcript);
       const transcriptCanAppend =
         sameInode &&
-        antigravityTranscriptPrefixMatches(bytes, prev) &&
-        (!prev.hasNativeSteps || bytes.length === prev.size);
+        antigravityTranscriptPrefixMatches(transcriptBytes, prev) &&
+        (!prev.hasNativeSteps || transcriptBytes.length === prev.size);
       const sameSource =
         !fileSourceByPath.has(filePath) ||
         (prev.source == null ? defaultSource : prev.source) === fileSourceByPath.get(filePath);
@@ -23134,7 +23662,17 @@ async function parseAntigravityIncremental({
         });
         projectChanged = antigravityProjectAssignmentChanged(prev, projectContext);
       }
-      if (!transcriptCanAppend || !sameDb || staleExtractor || !sameSource || projectChanged) {
+      const coverageChanged =
+        transcriptCanAppend &&
+        antigravityCoverageChanged(transcriptBytes, prev, dbPath);
+      if (
+        !transcriptCanAppend ||
+        !sameDb ||
+        staleExtractor ||
+        !sameSource ||
+        projectChanged ||
+        coverageChanged
+      ) {
         if (!inventoryComplete) {
           deferredIncompletePaths.add(filePath);
         } else {
@@ -23216,7 +23754,11 @@ async function parseAntigravityIncremental({
     // cannot be mistaken for an append. A cursor without this hash is treated
     // conservatively and gets one reconciliation pass.
     const transcriptReadRequired =
-      !sameTranscriptStats || !currentVersion || !prev?.transcriptHash || needsFullRebuild;
+      !sameTranscriptStats || !currentVersion || !prev?.transcriptHash || needsFullRebuild ||
+      // Coverage can only be compared against the bytes. A cursor that billed
+      // uncovered generations must be read again so a later planner step retracts
+      // that supplement instead of being merged on top of it.
+      Boolean(prev?.supplementedSteps);
     if (transcriptReadRequired) {
       transcriptBytes = await readStableAntigravityTranscript(filePath, transcript);
       transcriptHash = hashAntigravityTranscript(transcriptBytes);
@@ -23345,11 +23887,19 @@ async function parseAntigravityIncremental({
         staleExtractor ||
         !sameSource ||
         projectChanged ||
-        (!sameTranscriptContent && (prev.hasNativeSteps || !transcriptCanAppend)));
+        (!sameTranscriptContent && (prev.hasNativeSteps || !transcriptCanAppend)) ||
+        // A pure append can turn a previously supplemented generation into a
+        // transcript PLANNER_RESPONSE. The cursor stores no per-step identity,
+        // so the whole ledger is reconciled instead of merging the step twice.
+        (transcriptCanAppend && antigravityCoverageChanged(transcriptBytes, prev, dbPath)));
+
+    // The database can change after preflight. A capped ledger cannot safely
+    // subtract its own history, even if reconciliation was only selected here.
     if (needsReconcile && prev.contributionsComplete === false) {
-      // A session can change after the capped-ledger preflight. Retry with a
-      // fresh inventory before replacing totals we cannot fully subtract.
-      continue;
+      if (!inventoryComplete) continue;
+      // No queues or cursors have been published. Discard this pass's private
+      // work and rebuild the whole source once; that pass cannot reconcile.
+      return parseAntigravityIncrementalPass(options, true);
     }
 
     // Reconciliation reparses the complete transcript. Even when stat metadata
@@ -23411,6 +23961,7 @@ async function parseAntigravityIncremental({
         filePath,
         ...(transcriptBytes ? { rawBuffer: transcriptBytes } : {}),
         lastLine: 0,
+        supplementUncovered: true,
         baselineLine: needsFullRebuild ? 0 : baselineLine,
         watermarkLine: Number(prev?.lastLine || 0),
         initialUsageSource: prev?.usageSource,
@@ -23440,6 +23991,8 @@ async function parseAntigravityIncremental({
         filePath,
         ...(transcriptBytes ? { rawBuffer: transcriptBytes } : {}),
         lastLine,
+        // Even a zero-line cursor may already hold billed native supplements.
+        supplementUncovered: !prev || !sameDb || !canResume,
         baselineLine,
         initialContextTokens,
         initialPrevContext,
@@ -23455,6 +24008,12 @@ async function parseAntigravityIncremental({
         projectKey,
       });
 
+      // An unchanged-db resume skips the supplemental pass but keeps its billed
+      // contributions. Keep their step identities too, until a full walk
+      // recomputes which generations are still absent from the transcript.
+      if (canResume && sameDb && Array.isArray(prev?.supplementedSteps)) {
+        result.supplementedSteps = prev.supplementedSteps;
+      }
       const mergedContributions = { ...(prev?.contributions || {}) };
       for (const [cKey, cVal] of Object.entries(result.contributions || {})) {
         if (!mergedContributions[cKey]) {
@@ -23466,6 +24025,11 @@ async function parseAntigravityIncremental({
       result.contributions = mergedContributions;
     }
 
+    // A rebuild must be atomic. A database-only cascade cannot fall back to
+    // an estimate if another session changed during the preflight pass.
+    if (needsFullRebuild && dbIdentity.dbExists && !result.dbReadOk) {
+      throw new Error("Cannot rebuild Antigravity usage while SQLite is unavailable");
+    }
     if (result.deferred && prev) {
       if (needsFullRebuild && !hourlyStateBeforeReconcile) {
         throw new Error(`Cannot rebuild Antigravity transcript while SQLite is unavailable: ${filePath}`);
@@ -23539,8 +24103,13 @@ async function parseAntigravityIncremental({
       usageSource: result.usageSource,
       hasNativeSteps: result.hasNativeSteps,
       dbReadOk: result.dbReadOk !== false,
+      // Only a cursor that supplemented uncovered generations needs its transcript
+      // reread on an unchanged stat. Drop the marker once the transcript catches up.
+      ...(result.supplementedSteps ? { supplementedSteps: result.supplementedSteps } : {}),
       contributions: contributionState.contributions,
-      contributionsComplete: contributionState.complete,
+      // Merging new deltas does not recover entries discarded by an earlier cap.
+      contributionsComplete: contributionState.complete &&
+        (needsFullRebuild || needsReconcile || isLegacy || prev?.contributionsComplete !== false),
       updatedAt: new Date().toISOString(),
     };
 
@@ -23574,200 +24143,9 @@ async function parseAntigravityIncremental({
   return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
 }
 
-function decodeAntigravityVarint(buf, offset) {
-  if (!Buffer.isBuffer(buf) || !Number.isSafeInteger(offset) || offset < 0) {
-    throw new RangeError("invalid Antigravity protobuf offset");
-  }
-  const start = offset;
-  let res = 0;
-  for (let count = 0; count < 10; count++) {
-    if (offset >= buf.length) throw new RangeError("truncated Antigravity protobuf varint");
-    const b = buf[offset++];
-    // 64 bits is nine 7-bit groups plus one bit of a tenth byte.
-    if (count === 9 && b > 1) throw new RangeError("Antigravity protobuf varint exceeds 64 bits");
-    res += (b & 0x7f) * 2 ** (count * 7);
-    if (!(b & 0x80)) {
-      if (Number.isSafeInteger(res)) return [res, offset];
-      // Antigravity writes 2^64 - 1 in fields the extractor never reads. The
-      // float sum has already lost precision, so re-read the bytes exactly.
-      let exact = 0n;
-      for (let i = start; i < offset; i++) {
-        exact |= BigInt(buf[i] & 0x7f) << BigInt((i - start) * 7);
-      }
-      return [exact, offset];
-    }
-  }
-  throw new RangeError("overlong Antigravity protobuf varint");
-}
-
-function findAntigravityProtoFields(buf) {
-  if (!Buffer.isBuffer(buf)) throw new RangeError("invalid Antigravity protobuf payload");
-  const fields = [];
-  let offset = 0;
-  while (offset < buf.length) {
-    const [tag, next] = decodeAntigravityVarint(buf, offset);
-    if (typeof tag !== "number") throw new RangeError("unsafe Antigravity protobuf field tag");
-    offset = next;
-    const fieldNum = Math.floor(tag / 8);
-    const wireType = tag & 7;
-    if (fieldNum <= 0) throw new RangeError("invalid Antigravity protobuf field number");
-    if (wireType === 0) {
-      // May be a BigInt; token reads use Number.isSafeInteger, so it is never billed.
-      const [val, vNext] = decodeAntigravityVarint(buf, offset);
-      offset = vNext;
-      fields.push({ num: fieldNum, val });
-    } else if (wireType === 2) {
-      const [len, lNext] = decodeAntigravityVarint(buf, offset);
-      offset = lNext;
-      if (len > buf.length - offset) {
-        throw new RangeError("truncated Antigravity protobuf field");
-      }
-      fields.push({ num: fieldNum, val: buf.subarray(offset, offset + len) });
-      offset += len;
-    } else if (wireType === 1) {
-      if (buf.length - offset < 8) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 8;
-    } else if (wireType === 5) {
-      if (buf.length - offset < 4) throw new RangeError("truncated Antigravity protobuf field");
-      offset += 4;
-    } else {
-      throw new RangeError("unsupported Antigravity protobuf wire type");
-    }
-  }
-  return fields;
-}
-
-function extractAntigravityProtoDurationMs(buf) {
-  if (!Buffer.isBuffer(buf)) return null;
-  try {
-    const fields = findAntigravityProtoFields(buf);
-    const secVal = fields.find((f) => f.num === 1)?.val;
-    const nanoVal = fields.find((f) => f.num === 2)?.val;
-    const seconds = Number.isSafeInteger(secVal) && secVal >= 0 ? secVal : 0;
-    const nanos = Number.isSafeInteger(nanoVal) && nanoVal >= 0 ? nanoVal : 0;
-    const ms = seconds * 1000 + nanos / 1e6;
-    return Number.isFinite(ms) && ms > 0 ? ms : null;
-  } catch (_err) {
-    return null;
-  }
-}
-
-function extractAntigravityGenInfo(buf) {
-  try {
-    const root = findAntigravityProtoFields(buf);
-    const f1 = root.find((f) => f.num === 1)?.val;
-    if (!f1) return null;
-
-    const inner = findAntigravityProtoFields(f1);
-    let model = null;
-    const f19 = inner.find((f) => f.num === 19)?.val;
-    if (f19) model = Buffer.from(f19).toString("utf8").trim();
-
-    let contextTokens = 0;
-    const f9 = inner.find((f) => f.num === 9)?.val;
-    if (f9) {
-      const f10 = findAntigravityProtoFields(f9).find((f) => f.num === 10)?.val;
-      if (f10) {
-        const tok = findAntigravityProtoFields(f10).find((f) => f.num === 1)?.val;
-        if (Number.isSafeInteger(tok)) contextTokens = tok;
-      }
-    }
-
-    let lastStepIndex = null;
-    for (const f of inner) {
-      if (f.num !== 20 || !f.val) continue;
-      const kv = findAntigravityProtoFields(f.val);
-      const k = kv.find((x) => x.num === 1)?.val;
-      const v = kv.find((x) => x.num === 2)?.val;
-      if (k && Buffer.from(k).toString("utf8") === "last_step_index" && v) {
-        const rawStepIndex = Buffer.from(v).toString("utf8").trim();
-        if (/^\d+$/.test(rawStepIndex)) {
-          const parsed = Number(rawStepIndex);
-          if (Number.isSafeInteger(parsed)) lastStepIndex = parsed;
-        }
-      }
-    }
-
-    const f11 = inner.find((f) => f.num === 11)?.val;
-    const f12 = inner.find((f) => f.num === 12)?.val;
-    const timeToFirstTokenMs = f11 ? extractAntigravityProtoDurationMs(f11) : null;
-    const streamingDurationMs = f12 ? extractAntigravityProtoDurationMs(f12) : null;
-    const durationMs =
-      (timeToFirstTokenMs || 0) + (streamingDurationMs || 0) > 0
-        ? (timeToFirstTokenMs || 0) + (streamingDurationMs || 0)
-        : null;
-
-    let uncachedInput;
-    let cachedInput;
-    let outputTokens;
-    let textOutput;
-    let reasoningOutput;
-    let hasUsageMetadata = false;
-
-    const f4 = inner.find((f) => f.num === 4)?.val;
-    if (f4) {
-      // Antigravity internal usage message layout (Field 4):
-      // - f4.1: system / tool instruction prefix tokens (per-model fixed prefix)
-      // - f4.2: user / prompt tokens for this turn
-      // - f4.3: total output tokens checksum (f4.9 text + f4.10 reasoning)
-      // - f4.5: cached prompt tokens (cache read)
-      // - f4.9: text output tokens
-      // - f4.10: reasoning / thought tokens
-      const f4fields = findAntigravityProtoFields(f4);
-      const sTok = f4fields.find((f) => f.num === 1)?.val;
-      const pTok = f4fields.find((f) => f.num === 2)?.val;
-      const cTok = f4fields.find((f) => f.num === 5)?.val;
-      const oTok = f4fields.find((f) => f.num === 3)?.val;
-      const tTok = f4fields.find((f) => f.num === 9)?.val;
-      const rTok = f4fields.find((f) => f.num === 10)?.val;
-      if (
-        Number.isSafeInteger(sTok) ||
-        Number.isSafeInteger(pTok) ||
-        Number.isSafeInteger(cTok) ||
-        Number.isSafeInteger(oTok) ||
-        Number.isSafeInteger(tTok) ||
-        Number.isSafeInteger(rTok)
-      ) {
-        hasUsageMetadata = true;
-        const sysTokens = Number.isSafeInteger(sTok) ? sTok : 0;
-        const promptTokens = Number.isSafeInteger(pTok) ? pTok : 0;
-        uncachedInput = sysTokens + promptTokens;
-        cachedInput = Number.isSafeInteger(cTok) ? cTok : 0;
-        outputTokens = Number.isSafeInteger(oTok) ? oTok : 0;
-        textOutput = Number.isSafeInteger(tTok) ? tTok : 0;
-        reasoningOutput = Number.isSafeInteger(rTok) ? rTok : 0;
-      }
-    }
-
-    return {
-      model,
-      contextTokens,
-      lastStepIndex,
-      ...(durationMs !== null
-        ? {
-            durationMs,
-            ...(timeToFirstTokenMs !== null ? { timeToFirstTokenMs } : {}),
-            ...(streamingDurationMs !== null ? { streamingDurationMs } : {}),
-          }
-        : {}),
-      ...(hasUsageMetadata
-        ? {
-            uncachedInput,
-            cachedInput,
-            outputTokens,
-            textOutput,
-            reasoningOutput,
-            hasUsageMetadata: true,
-          }
-        : {}),
-    };
-  } catch (_error) {
-    return null;
-  }
-}
-
 function resolveAntigravityDbPath(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
+  if (/[/\\]conversations[/\\][^/\\]+\.db$/.test(transcriptPath)) return transcriptPath;
   const m = transcriptPath.match(/^(.*)[/\\]brain[/\\]([^/\\]+)[/\\]\.system_generated[/\\]logs[/\\]transcript.*\.jsonl$/);
   if (!m) return null;
   return path.join(m[1], "conversations", `${m[2]}.db`);
@@ -23797,7 +24175,7 @@ function extractAntigravityStepInfo(buffer, sessionId) {
     const origin = get(generation, 4)?.toString();
     if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(origin) &&
         origin.toLowerCase() !== sessionId.toLowerCase()) {
-      return { borrowed: true };
+      return { borrowed: true, generationIndex: get(generation, 3) ?? 0 };
     }
     const usage = findAntigravityProtoFields(get(fields, 9));
     const created = findAntigravityProtoFields(get(fields, 1));
@@ -23813,7 +24191,7 @@ function extractAntigravityStepInfo(buffer, sessionId) {
     );
     const bucketStart = millis > 0 ? toUtcHalfHourStart(millis) : null;
     return totals && bucketStart
-      ? { totals, bucketStart, generationIndex: reference ? (get(generation, 3) ?? 0) : null }
+      ? { totals, bucketStart, timestamp: new Date(millis).toISOString(), generationIndex: reference ? (get(generation, 3) ?? 0) : null }
       : null;
   } catch (_err) {
     return null;
@@ -23859,6 +24237,8 @@ function readAntigravityConversationDb(dbPath) {
     const generationsByStep = new Map();
     const generationsByIndex = new Map();
     const nativeSteps = new Map();
+    const generations = new Map();
+    const linkedGenerations = [];
     const sessionId = path.basename(dbPath, ".db");
     for (const r of queries.length ? read(queries.join(" UNION ALL ") + " ORDER BY kind,idx") : []) {
       if (!r.hex) continue;
@@ -23867,21 +24247,25 @@ function readAntigravityConversationDb(dbPath) {
         const step = extractAntigravityStepInfo(buf, sessionId);
         if (step) {
           const generation = generationsByIndex.get(step.generationIndex);
-          nativeSteps.set(r.idx, { ...step, model: generation?.model });
+          nativeSteps.set(r.idx, { ...step, model: generation?.model, generationIdentity: generation?.generationIdentity });
         }
         continue;
       }
       const info = extractAntigravityGenInfo(buf);
-      if (info?.model) generationsByIndex.set(r.idx, info);
-      if (
-        info &&
-        info.lastStepIndex != null &&
-        (info.hasUsageMetadata || info.contextTokens > 0)
-      ) {
-        generationsByStep.set(info.lastStepIndex + 1, info);
+      if (!info) continue;
+      info.generationIdentity = antigravityGenerationIdentity(info, r.idx);
+      generationsByIndex.set(r.idx, info);
+      if (!(info.hasUsageMetadata || info.contextTokens > 0)) continue;
+      if (info.hasUsageMetadata && !generations.has(info.generationIdentity)) {
+        generations.set(info.generationIdentity, info);
       }
+      if (info.lastStepIndex != null) linkedGenerations.push(info);
     }
-    return { generationsByStep, nativeSteps };
+    // A context-only alias can precede the reported counters in the database.
+    for (const info of linkedGenerations) {
+      generationsByStep.set(info.lastStepIndex + 1, generations.get(info.generationIdentity) || info);
+    }
+    return { generationsByStep, nativeSteps, generations };
   } catch (_) {
     return null;
   } finally {
@@ -23902,6 +24286,7 @@ async function parseAntigravityFile({
   initialModel,
   initialLastPlannerModel,
   initialUsageSource,
+  supplementUncovered = !(Number(lastLine) > 0),
   hourlyState,
   touchedBuckets,
   source,
@@ -23909,8 +24294,9 @@ async function parseAntigravityFile({
   projectTouchedBuckets,
   projectRef,
   projectKey,
+  onUsage,
 }) {
-  const raw = Buffer.isBuffer(rawBuffer)
+  const raw = filePath.endsWith(".db") ? "" : Buffer.isBuffer(rawBuffer)
     ? rawBuffer.toString("utf8")
     : await fs.readFile(filePath, "utf8").catch(() => null);
   if (raw === null) {
@@ -23958,7 +24344,7 @@ async function parseAntigravityFile({
     };
   }
   const sqliteCursor = initialUsageSource === "sqlite";
-  const hasSqliteMetadata = Boolean(stepMap?.size) || hasNativeSteps;
+  const hasSqliteMetadata = Boolean(stepMap?.size || database?.generations.size) || hasNativeSteps;
   const resumed =
     canResume &&
     (cachedTokens > 0 || cachedModel !== null) &&
@@ -23979,6 +24365,18 @@ async function parseAntigravityFile({
       typeof initialLastPlannerModel === "string" ? initialLastPlannerModel : cachedModel;
   }
   let lastCompletedLine = Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length);
+  let supplementedSteps = null;
+  const seenGenerations = new Set();
+  // Reconstruct dedup state from the persisted transcript prefix on resumes.
+  for (let i = 0; i < scanStart; i++) {
+    try {
+      const event = JSON.parse(lines[i]);
+      const info = event.type === "PLANNER_RESPONSE" && stepMap?.get(event.step_index);
+      if (info?.hasUsageMetadata && (!event.status || event.status === "DONE") && event.created_at && toUtcHalfHourStart(event.created_at)) {
+        seenGenerations.add(info.generationIdentity);
+      }
+    } catch { /* same readable-prefix behavior as the parser */ }
+  }
 
   const addStep = (model, bucketStart, totals) => {
     const cKey = `${source}|${model}|${bucketStart}|${projectKey || ""}`;
@@ -24020,6 +24418,7 @@ async function parseAntigravityFile({
     const isPlanner = parsed.type === "PLANNER_RESPONSE";
     const nativeStep = isPlanner ? nativeSteps?.get(parsed.step_index) : null;
     if (nativeStep?.borrowed || (nativeStep && matchedNativeSteps.has(parsed.step_index))) {
+      if (nativeStep?.borrowed) seenGenerations.add(stepMap?.get(parsed.step_index)?.generationIdentity);
       lastCompletedLine = i + 1;
       continue;
     }
@@ -24027,6 +24426,16 @@ async function parseAntigravityFile({
       isPlanner && stepMap && Number.isFinite(parsed.step_index)
         ? stepMap.get(parsed.step_index)
         : null;
+    if (dbTurn?.hasUsageMetadata) {
+      const identity = dbTurn.generationIdentity;
+      if (seenGenerations.has(identity)) {
+        lastCompletedLine = i + 1;
+        continue;
+      }
+      // A malformed timestamp cannot consume a generation: a later alias
+      // or the native supplemental pass must still be able to account for it.
+      if ((!parsed.status || parsed.status === "DONE") && (nativeStep?.bucketStart || (parsed.created_at && toUtcHalfHourStart(parsed.created_at)))) seenGenerations.add(identity);
+    }
     const dbContextTokens = dbTurn && dbTurn.contextTokens > 0 ? dbTurn.contextTokens : 0;
     const recordedModel = isPlanner ? normalizeAntigravityTranscriptModel(
       nativeStep?.model || parsed.model || dbTurn?.model,
@@ -24055,7 +24464,7 @@ async function parseAntigravityFile({
       continue;
     }
 
-    const timestamp = parsed.created_at;
+    const timestamp = nativeStep?.timestamp || parsed.created_at;
     const bucketStart = nativeStep?.bucketStart || (timestamp ? toUtcHalfHourStart(timestamp) : null);
     if (!bucketStart) {
       contextTokens += eventContextTokens;
@@ -24066,6 +24475,7 @@ async function parseAntigravityFile({
     let model = currentModel || "antigravity-unknown";
     let delta = initTotals();
     let billedPlanner = false;
+    let reportedUsage = false;
 
     if (isPlanner && (!parsed.status || parsed.status === "DONE")) {
       const nativeTotals = nativeStep?.totals;
@@ -24073,10 +24483,14 @@ async function parseAntigravityFile({
         parsed.input_tokens, parsed.output_tokens, parsed.cache_read_tokens, parsed.cache_write_tokens,
         nativeTotals?.reasoning_output_tokens,
       );
+      reportedUsage = Boolean(reported || nativeTotals || dbTurn?.hasUsageMetadata);
       if (reported || nativeTotals) {
         delta = reported || nativeTotals;
         billedPlanner = true;
-        if (nativeStep) matchedNativeSteps.add(parsed.step_index);
+        if (nativeStep) {
+          matchedNativeSteps.add(parsed.step_index);
+          if (nativeStep.generationIdentity) seenGenerations.add(nativeStep.generationIdentity);
+        }
         contextTokens = dbContextTokens || delta.input_tokens + delta.cached_input_tokens;
       } else if (dbTurn?.hasUsageMetadata) {
         const uncached = dbTurn.uncachedInput || 0;
@@ -24091,9 +24505,10 @@ async function parseAntigravityFile({
 
         delta.input_tokens = uncached;
         delta.cached_input_tokens = cached;
+        delta.cache_creation_input_tokens = dbTurn.cacheWrite || 0;
         delta.output_tokens = output;
         delta.reasoning_output_tokens = reasoning;
-        delta.total_tokens = uncached + cached + output + reasoning;
+        delta.total_tokens = uncached + cached + delta.cache_creation_input_tokens + output + reasoning;
         delta.billable_total_tokens = delta.total_tokens;
         delta.conversation_count = 1;
         billedPlanner = delta.total_tokens > 0;
@@ -24136,6 +24551,12 @@ async function parseAntigravityFile({
     }
 
     addStep(model, bucketStart, delta);
+    if (typeof onUsage === "function") {
+      onUsage({
+        timestamp: timestamp && toUtcHalfHourStart(timestamp) ? timestamp : bucketStart,
+        model, ...delta, usage_precision: reportedUsage ? "reported" : "estimated",
+      });
+    }
     const isNewForCounter = watermarkLine > 0 ? i >= watermarkLine : true;
     if (isNewForCounter) {
       eventsAggregated += 1;
@@ -24150,14 +24571,45 @@ async function parseAntigravityFile({
     lastCompletedLine = i + 1;
   }
 
-  // Legacy cursors already counted older history without per-file totals.
-  // Only reconcile native-only history when the ledger owns that history.
+  // Only the new per-file ledger owns native-only history. Keep the
+  // pre-ledger baseline intact; a fork's parent steps must never be billed.
   if (baselineLine === 0 && lastLine === 0) {
     for (const [index, step] of nativeSteps || []) {
+      const identity = step.generationIdentity || stepMap.get(index)?.generationIdentity;
+      if (identity && seenGenerations.has(identity)) continue;
+      if (identity) seenGenerations.add(identity);
       if (!step.totals || matchedNativeSteps.has(index)) continue;
       const model = normalizeAntigravityTranscriptModel(step.model) || "antigravity-unknown";
       addStep(model, step.bucketStart, step.totals);
+      if (typeof onUsage === "function") {
+        onUsage({ timestamp: step.timestamp || step.bucketStart, model, ...step.totals, usage_precision: "reported" });
+      }
       if (watermarkLine === 0) eventsAggregated += 1;
+    }
+  }
+
+  // A transcript can lag the database. Attribute remaining generations once;
+  // remember linked steps so a later append retracts the old contribution.
+  if (baselineLine === 0 && supplementUncovered && database?.generations.size) {
+    const uncovered = new Map([...database.generations].filter(([id]) => !seenGenerations.has(id)));
+    const links = [...stepMap].filter(([, info]) => uncovered.has(info.generationIdentity)).map(([step]) => step);
+    if (links.length) supplementedSteps = links;
+    if (uncovered.size) {
+      const native = await require("./antigravity-native").readAntigravityNativeSession(dbPath);
+      for (const event of native.events) {
+        const info = uncovered.get(event.generation_identity);
+        const timestamp = event.created_at;
+        const bucketStart = timestamp ? toUtcHalfHourStart(timestamp) : null;
+        if (!info || !bucketStart) continue;
+        const output = info.textOutput > 0 ? info.textOutput + info.reasoningOutput : info.outputTokens;
+        const delta = antigravityReportedTotals(info.uncachedInput, output, info.cachedInput,
+          info.cacheWrite, info.reasoningOutput);
+        if (!delta) continue;
+        const model = normalizeAntigravityTranscriptModel(info.model) || currentModel || "antigravity-unknown";
+        addStep(model, bucketStart, delta);
+        if (typeof onUsage === "function") onUsage({ timestamp, model, ...delta, usage_precision: "reported" });
+        eventsAggregated += 1;
+      }
     }
   }
 
@@ -24171,6 +24623,7 @@ async function parseAntigravityFile({
     usageSource: hasSqliteMetadata ? "sqlite" : "estimated",
     hasNativeSteps,
     dbReadOk: !dbPath || database !== null,
+    ...(supplementedSteps ? { supplementedSteps } : {}),
     contributions,
   };
 }
@@ -24179,8 +24632,10 @@ async function readAntigravityDefaultModel(filePath) {
   try {
     // filePath: …/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl
     // Go up 5 levels to reach the variant root (e.g. …/antigravity-cli/)
-    let dir = filePath;
-    for (let i = 0; i < 5; i++) dir = path.dirname(dir);
+    let dir = filePath.endsWith(".db") ? path.dirname(path.dirname(filePath)) : filePath;
+    if (!filePath.endsWith(".db")) {
+      for (let i = 0; i < 5; i++) dir = path.dirname(dir);
+    }
     const raw = await fs.readFile(path.join(dir, "settings.json"), "utf8");
     const settings = JSON.parse(raw);
     if (settings.model && typeof settings.model === "string") {
@@ -27194,6 +27649,8 @@ module.exports = {
   listOpencodeMessageFiles,
   readOpencodeDbMessages,
   readOpencodeDbMessagesIncremental,
+  opencodeDbIdentity,
+  sameOpencodeDbIdentity,
   readMimoDbMessages,
   readZcodeDbMessages,
   coerceEpochMs,
@@ -27210,6 +27667,7 @@ module.exports = {
   resolveQoderCnProjectsDir,
   listQoderNewSessionFiles,
   parseQoderNewIncremental,
+  migrateLegacyQoderJsonlKeys,
   resolveKiroBasePath,
   resolveKiroDbPath,
   resolveKiroJsonlPath,
@@ -27329,6 +27787,8 @@ module.exports = {
   readUnslothUsageRows,
   normalizeUnslothUsageRow,
   parseUnslothIncremental,
+  parseOllamaIncremental,
+  parseMlxIncremental,
   resolveAnythingllmDbPath,
   parseAnythingllmTimestamp,
   readAnythingllmUsageRows,
@@ -27422,6 +27882,7 @@ module.exports = {
   ANTIGRAVITY_CURSOR_VERSION,
   ANTIGRAVITY_EXTRACTOR_REVISION,
   resolveAntigravityBrainDirs,
+  findAntigravityTranscript,
   listAntigravitySessionFiles,
   listAntigravityTranscripts,
   listAntigravityTranscriptsWithStatus,
@@ -27436,6 +27897,7 @@ module.exports = {
   resolveAntigravityDbPath,
   extractAntigravityGenInfo,
   readAntigravityConversationDb,
+  parseAntigravityFile,
 
   // Trae SOLO (ByteDance AI IDE)
   resolveTraePath,

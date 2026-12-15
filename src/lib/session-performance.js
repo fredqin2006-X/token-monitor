@@ -65,13 +65,14 @@ function accumulator({ minOutput = MIN_OUTPUT, minDurationMs = MIN_DURATION_MS }
   let total = normalizePerformance();
   const byModel = new Map();
   const samples = [];
+  const windows = new Map();
   function add(model, delta) {
     total = mergePerformance(total, delta);
     if (model) byModel.set(model, mergePerformance(byModel.get(model), delta));
   }
   function request(model, outputTokens, start, end, meta) {
     const duration = start !== null && end !== null ? end - start : 0;
-    record(model, outputTokens, duration, meta);
+    record(model, outputTokens, duration, { timestampMs: end, ...meta });
   }
   function requestDuration(model, outputTokens, durationMs, meta) {
     record(model, outputTokens, durationMs, meta);
@@ -95,12 +96,25 @@ function accumulator({ minOutput = MIN_OUTPUT, minDurationMs = MIN_DURATION_MS }
       first_response_ms: Number.isFinite(meta?.firstResponseMs) ? meta.firstResponseMs : null,
       ...(meta?.timing ? { timing: meta.timing } : {}),
     });
+    // A timed request belongs to the half hour in which it completed.
+    const end = meta?.timestampMs;
+    if (!model || !Number.isFinite(end) || !Number.isFinite(new Date(end).getTime())) return;
+    const start = Math.floor(end / 1800000) * 1800000;
+    const key = start + "\0" + model;
+    const bucket = windows.get(key) || { hour_start: new Date(start).toISOString(), model,
+      output_tokens: 0, duration_ms: 0, requests: 0 };
+    bucket.output_tokens += outputTokens;
+    bucket.duration_ms += duration;
+    bucket.requests++;
+    windows.set(key, bucket);
   }
   function firstResponse(model, timeMs, timestampMs) {
     add(model, { first_response_total_ms: timeMs, first_response_sample_count: 1 });
     samples.push({ model, timestamp_ms: timestampMs, first_response_ms: timeMs, timing: "first_token" });
   }
-  return { add, request, requestDuration, firstResponse, finish: () => ({ performance: total, byModel, samples }) };
+  return { add, request, requestDuration, firstResponse, finish: () => ({
+    performance: total, byModel, samples, windows: [...windows.values()],
+  }) };
 }
 
 function createClaudePerformanceCollector() {
@@ -322,7 +336,24 @@ function createAntigravityPerformanceCollector() {
   return { consume, finish: collector.finish };
 }
 
+function modelTimings(sessions, include) {
+  const totals = new Map();
+  for (const session of sessions) {
+    for (const bucket of session.performance_windows || []) {
+      if (!bucket?.model || !include(bucket) || !(bucket.duration_ms > 0) || !(bucket.output_tokens > 0)) continue;
+      const key = bucket.model.toLowerCase();
+      const row = totals.get(key) || { model: bucket.model, output_tokens: 0, duration_ms: 0, requests: 0 };
+      row.output_tokens += nonNegative(bucket.output_tokens);
+      row.duration_ms += nonNegative(bucket.duration_ms);
+      row.requests += nonNegative(bucket.requests);
+      totals.set(key, row);
+    }
+  }
+  return [...totals.values()];
+}
+
 module.exports = {
+  modelTimings,
   normalizePerformance,
   mergePerformance,
   createClaudePerformanceCollector,

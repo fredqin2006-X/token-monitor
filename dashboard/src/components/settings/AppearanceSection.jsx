@@ -4,11 +4,12 @@ import { useTheme } from "../../hooks/useTheme.js";
 import { useLocale } from "../../hooks/useLocale.js";
 import { useCurrency } from "../../hooks/useCurrency.js";
 import { useTokenFormat } from "../../hooks/useTokenFormat.js";
-import { DE_LOCALE, EN_LOCALE, JA_LOCALE, KO_LOCALE, SYSTEM_LOCALE, ZH_CN_LOCALE, ZH_TW_LOCALE } from "../../lib/locale";
+import { DE_LOCALE, EN_LOCALE, FR_LOCALE, JA_LOCALE, KO_LOCALE, SYSTEM_LOCALE, ZH_CN_LOCALE, ZH_TW_LOCALE } from "../../lib/locale";
 import { CURRENCY_USD, getSupportedCurrencies } from "../../lib/currency";
 import { copy } from "../../lib/copy";
 import { Select } from "../../ui/components";
-import { SectionCard, SegmentedControl, SettingsRow } from "./Controls.jsx";
+import { SectionCard, SegmentedControl, SettingsRow, ToggleSwitch } from "./Controls.jsx";
+import { useAppearance } from "../../ui/foundation/AppearanceProvider.jsx";
 import { TOKEN_FORMAT_MODES, TOKEN_GROUPINGS, TOKEN_UNIT_SYSTEMS } from "../../lib/token-format.js";
 
 function buildThemeOptions() {
@@ -28,6 +29,7 @@ function buildLanguageOptions() {
     { value: JA_LOCALE, label: copy("settings.appearance.language.japanese") },
     { value: KO_LOCALE, label: copy("settings.appearance.language.korean") },
     { value: DE_LOCALE, label: copy("settings.appearance.language.german") },
+    { value: FR_LOCALE, label: copy("settings.appearance.language.french") },
   ];
 }
 
@@ -55,6 +57,7 @@ function LanguageDropdown({ locale, setLocale }) {
   const options = buildLanguageOptions();
   return (
     <Select
+      compactWidth="!w-36"
       value={locale}
       onValueChange={setLocale}
       options={options}
@@ -77,6 +80,7 @@ function CurrencyDropdown({ currency, setCurrency }) {
   }));
   return (
     <Select
+      compactWidth="!w-36"
       value={currency}
       onValueChange={setCurrency}
       options={options}
@@ -107,6 +111,7 @@ function CurrencyHint({ currency, rate, rateSource, rateFetchedAt }) {
 }
 
 export function AppearanceSection() {
+  const controls = useAppearance();
   const { theme, setTheme } = useTheme();
   const { locale, setLocale } = useLocale();
   const { currency, rate, rateSource, rateFetchedAt, setCurrency } = useCurrency();
@@ -124,8 +129,21 @@ export function AppearanceSection() {
       <SettingsRow
         label={copy("settings.appearance.theme.label")}
         hint={copy("settings.appearance.theme.hint")}
-        control={<SegmentedControl options={buildThemeOptions()} value={theme} onChange={setTheme} />}
+        control={<SegmentedControl ariaLabel={copy("settings.appearance.theme.label")} options={buildThemeOptions()} value={theme} onChange={setTheme} />}
       />
+      {controls && (
+        <SettingsRow
+          label={copy("settings.appearance.glass.label")}
+          hint={copy("settings.appearance.glass.hint")}
+          control={
+            <ToggleSwitch
+              checked={controls.appearance === "glass"}
+              onChange={() => controls.setAppearance(controls.appearance === "glass" ? "classic" : "glass")}
+              ariaLabel={copy("settings.appearance.glass.label")}
+            />
+          }
+        />
+      )}
       <SettingsRow
         label={copy("settings.appearance.language.label")}
         hint={copy("settings.appearance.language.hint")}
@@ -148,6 +166,7 @@ export function AppearanceSection() {
         hint={copy("settings.appearance.token_format.hint")}
         control={
           <SegmentedControl
+            ariaLabel={copy("settings.appearance.token_format.label")}
             options={[
               {
                 value: TOKEN_FORMAT_MODES.COMPACT,
@@ -168,6 +187,7 @@ export function AppearanceSection() {
         hint={copy("settings.appearance.token_unit.hint")}
         control={
           <SegmentedControl
+            ariaLabel={copy("settings.appearance.token_unit.label")}
             disabled={tokenFormatMode !== TOKEN_FORMAT_MODES.COMPACT}
             options={[
               {
@@ -189,6 +209,7 @@ export function AppearanceSection() {
         hint={copy("settings.appearance.token_grouping.hint")}
         control={
           <SegmentedControl
+            ariaLabel={copy("settings.appearance.token_grouping.label")}
             options={[
               {
                 value: TOKEN_GROUPINGS.THOUSAND,

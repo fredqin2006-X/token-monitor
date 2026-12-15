@@ -39,37 +39,100 @@ export async function snapshotBounds(db: D1Database, period: string) {
     }
   );
 }
-export interface Snapshot extends Record<string, unknown> {
-  user_id: string;
+export function publicName(name: string | null | undefined) {
+  // OAuth providers can supply an email instead of a display name.
+  return typeof name === "string" && name.trim() && !name.includes("@")
+    ? name.trim()
+    : "TokenTracker User";
+}
+
+// Snapshots supply usage, never consent or identity. Don't fall back to a
+// previous name, avatar, or the account view's email-derived display name.
+export const publicMembers = `
+  SELECT s.user_id,s.leaderboard_anonymous AS is_anonymous,
+    CASE WHEN s.leaderboard_anonymous=1 THEN 'Anonymous'
+         ELSE coalesce(nullif(trim(s.display_name),''),json_extract(a.profile,'$.name')) END AS display_name,
+    CASE WHEN s.leaderboard_anonymous=0 THEN coalesce(s.avatar_url,json_extract(a.profile,'$.avatar_url')) END AS avatar_url,
+    CASE WHEN s.leaderboard_anonymous=0 AND s.show_github_url=1 THEN s.github_url END AS github_url
+  FROM tokentracker_user_settings s JOIN tt_auth_accounts a ON a.id=s.user_id
+  WHERE s.leaderboard_public=1 AND s.leaderboard_anonymous IN (0,1)`;
+
+// A profile and its likes are available only to named, ranked members.
+export const publicProfile = `
+  SELECT * FROM (${publicMembers}) p WHERE p.user_id=?1 AND p.is_anonymous=0
+    AND EXISTS(SELECT 1 FROM tokentracker_leaderboard_snapshots WHERE user_id=?1)`;
+
+const boardFrom = `
+  FROM tokentracker_leaderboard_snapshots r JOIN (${publicMembers}) p ON p.user_id=r.user_id`;
+const boardWhere = `
+  WHERE r.period=?1 AND r.from_day=?2 AND r.to_day=?3
+    AND (?4='[]' OR lower(r.user_id) NOT IN (SELECT value FROM json_each(?4)))`;
+
+const visibleBoard = boardFrom + boardWhere;
+
+// Never select a stale identity or expose a stable user ID on an anonymous row.
+const snapshotFields = `
+  r.period,r.from_day,r.to_day,r.generated_at,r.total_tokens,r.estimated_cost_usd,
+  r.gpt_tokens,r.claude_tokens,r.gemini_tokens,r.cursor_tokens,r.opencode_tokens,
+  r.openclaw_tokens,r.hermes_tokens,r.kiro_tokens,r.copilot_tokens,r.kimi_tokens,r.other_tokens,
+  CASE WHEN p.is_anonymous=0 THEN p.user_id END AS user_id,p.user_id IS NOT NULL AS is_public,
+  p.is_anonymous,p.display_name,p.avatar_url,p.github_url`;
+
+const throughTarget = `(r.rank,r.user_id) <= (SELECT rank,user_id FROM tokentracker_leaderboard_snapshots
+  WHERE period=?1 AND from_day=?2 AND to_day=?3 AND user_id=?5)`;
+
+interface DbSnapshot extends Record<string, unknown> {
+  tool_tokens?: string | null;
+  user_id: string | null;
   display_name: string | null;
-  rank: number;
   avatar_url: string | null;
+  github_url: string | null;
+  is_public: number;
+  is_anonymous: number | null;
+  rank?: number | null;
   generated_at: string;
   total_tokens: number;
-  estimated_cost_usd: number | null;
-  is_public: boolean | null;
+  estimated_cost_usd: string | null;
+  gpt_tokens: number | null;
+  claude_tokens: number | null;
+  gemini_tokens: number | null;
+  cursor_tokens: number | null;
+  hermes_tokens: number | null;
+  copilot_tokens: number | null;
 }
-type DbSnapshot = Omit<Snapshot, "is_public"> & { is_public: number | null };
-function publicRow(raw: DbSnapshot) {
+function publicRow(row: DbSnapshot, position?: number) {
   return {
-    ...raw,
-    is_public: raw.is_public === null ? null : Boolean(raw.is_public),
+    ...row,
+    rank: position ?? row.rank ?? null,
+    is_public: row.is_public === 1,
+    is_anonymous: row.is_anonymous === 1,
+    display_name: row.is_public ? publicName(row.display_name) : null,
     estimated_cost_usd:
-      raw.estimated_cost_usd == null ? null : Number(raw.estimated_cost_usd),
-  } as Snapshot;
+      row.estimated_cost_usd == null ? null : Number(row.estimated_cost_usd),
+  };
 }
+export type Snapshot = ReturnType<typeof publicRow>;
+
+// For an individual profile or badge, count only currently visible rows
+// through the target's stored position using the snapshot_rank index.
 export async function snapshotRow(
   db: D1Database,
   id: string,
   period: string,
   from: string,
   to: string,
+  blocked: Set<string>,
 ) {
+  if (blocked.has(id.toLowerCase())) return null;
   const raw = await db
-    .prepare(
-      "SELECT * FROM tokentracker_leaderboard_snapshots WHERE user_id=? AND period=? AND from_day=? AND to_day=?",
-    )
-    .bind(id, period, from, to)
+    .prepare(`SELECT ${snapshotFields},
+      CASE WHEN p.user_id IS NOT NULL THEN
+        (SELECT count(*) ${visibleBoard} AND ${throughTarget})
+      END AS rank
+      FROM tokentracker_leaderboard_snapshots r
+      LEFT JOIN (${publicMembers} AND s.user_id=?5 AND s.leaderboard_anonymous=0) p ON p.user_id=r.user_id
+      WHERE r.period=?1 AND r.from_day=?2 AND r.to_day=?3 AND r.user_id=?5`)
+    .bind(period, from, to, JSON.stringify([...blocked]), id)
     .first<DbSnapshot>();
   return raw ? publicRow(raw) : null;
 }
@@ -139,24 +202,83 @@ export async function leaderboard(
     return reportJson({ error: "Failed to fetch leaderboard" }, 500);
   const { from_day, to_day } = await snapshotBounds(db, period);
   const id = highlight(req, p);
-  const base =
-    " FROM tokentracker_leaderboard_snapshots WHERE period=? AND from_day=? AND to_day=?";
-  const args = [period, from_day, to_day];
-  const results = await db.batch([
-    db
-      .prepare("SELECT *" + base + " ORDER BY rank LIMIT ? OFFSET ?")
-      .bind(...args, limit, offset),
-    db.prepare("SELECT count(*) AS total" + base).bind(...args),
-  ]);
-  const all = (results[0].results as DbSnapshot[]).map(publicRow);
-  const total = Number((results[1].results[0] as { total: number }).total);
-  const me = id
-    ? await snapshotRow(db, id, ...(args as [string, string, string]))
-    : null;
-  const visible = all.filter((r) => !blocked.has(r.user_id.toLowerCase()));
-  const my = me && !blocked.has(me.user_id.toLowerCase()) ? me : null;
+  const agent = p.get("agent");
+  const includeTools = p.get("tools") === "1";
+  const args = [period, from_day, to_day, JSON.stringify([...blocked])];
+  const fixedColumn = agent && agentColumns.get(agent);
+  if (agent !== null && (!/^(?:pi-|prime-agent-)?[a-z0-9][a-z0-9_-]{0,63}$/.test(agent) ||
+    !["week", "month", "total"].includes(period)))
+    return reportJson({ error: "Unknown leaderboard agent or period" }, 400);
+
+  // Use the same consent and blocklist predicates for the tool totals, page
+  // and pinned row. The batch is a single D1 read snapshot. No raw log reads.
+  const queries: D1PreparedStatement[] = [];
+  const fields = snapshotFields + (includeTools ? ",r.tool_tokens" : "");
+  if (agent) {
+    // Identifiers only come from agentColumns. All other keys are bound paths.
+    // Older agent requests use legacy groups. In the tools view, rank by
+    // exactly the same key as the summary, even when a legacy column exists.
+    const useMap = includeTools || !fixedColumn;
+    const path = useMap ? ['$."' + agent + '"'] : [];
+    const scoreAt = (slot: number) => {
+      if (!useMap) return "r." + fixedColumn;
+      const exact = `json_extract(r.tool_tokens,?${slot})`;
+      return fixedColumn
+        ? `CASE WHEN r.tool_tokens IS NULL THEN r.${fixedColumn} ELSE ${exact} END`
+        : exact;
+    };
+    const score = scoreAt(8);
+    queries.push(db.prepare(`
+      WITH ranked AS (
+        SELECT r.user_id, ${score} AS score,
+          row_number() OVER (ORDER BY ${score} DESC,r.rank,r.user_id) AS position
+        ${visibleBoard} AND ${score}>0
+      )
+      SELECT ${fields}, n.position AS rank, n.score
+      ${boardFrom} JOIN ranked n ON n.user_id=r.user_id ${boardWhere}
+        AND (n.position BETWEEN ?5 AND ?6 OR (r.user_id=?7 AND p.is_anonymous=0))
+      ORDER BY n.position`)
+      .bind(...args, offset + 1, offset + limit, id, ...path));
+    queries.push(db.prepare(`SELECT count(*) AS total,max(r.generated_at) AS stamp
+      ${visibleBoard} AND ${scoreAt(5)}>0`).bind(...args, ...path));
+  } else {
+    queries.push(db.prepare(`SELECT ${fields} ${visibleBoard} ORDER BY r.rank,r.user_id LIMIT ?5 OFFSET ?6`)
+      .bind(...args, limit, offset));
+    if (id) {
+      queries.push(
+        db.prepare(`SELECT count(*) AS total, count(*) FILTER (WHERE ${throughTarget}) AS public_rank
+          ${visibleBoard}`).bind(...args, id),
+        db.prepare(`SELECT ${fields} ${visibleBoard} AND r.user_id=?5 AND p.is_anonymous=0`)
+          .bind(...args, id),
+      );
+    } else {
+      queries.push(db.prepare(`SELECT count(*) AS total ${visibleBoard}`).bind(...args));
+    }
+  }
+  if (includeTools) {
+    queries.push(db.prepare(`SELECT t.key AS source,sum(t.value) AS tokens,count(*) AS users
+      ${boardFrom} JOIN json_each(r.tool_tokens) t ${boardWhere}
+      AND t.value>0 GROUP BY t.key ORDER BY tokens DESC,source`).bind(...args));
+  }
+  const batch = await db.batch(queries);
+  const [page, count] = batch;
+  const { total, public_rank, stamp } = count.results[0] as {
+    total: number; public_rank?: number; stamp?: string;
+  };
+  if (agent && !fixedColumn && !total && !includeTools)
+    return reportJson({ error: "Unknown leaderboard agent or period" }, 400);
+
+  const rows = (page.results as DbSnapshot[]).map((row, index) => {
+    if (!agent) return publicRow(row, offset + index + 1);
+    const { score, ...rest } = row;
+    return publicRow({ ...rest, all_tokens: row.total_tokens, total_tokens: Number(score),
+      estimated_cost_usd: null });
+  });
+  const visible = agent ? rows.filter(r => r.rank! > offset && r.rank! <= offset + limit) : rows;
+  const me = !agent && id ? batch[2].results[0] as DbSnapshot | undefined : null;
+  const my = agent ? rows.find(r => r.user_id && r.user_id === id) : me ? publicRow(me, public_rank) : null;
   const ids = [
-    ...new Set([...visible.map((r) => r.user_id), ...(my ? [my.user_id] : [])]),
+    ...new Set([...visible, my].flatMap((r) => r?.user_id ? [r.user_id] : [])),
   ];
   const pro = await proBadges(db, ids);
   const badges = new Map<
@@ -178,21 +300,51 @@ export async function leaderboard(
       badges.set(r.user_id, b);
     }
   }
-  const decorate = (r: Snapshot) => ({
-    ...r,
-    ...(badges.get(r.user_id) || { badges: [], badge_count: 0 }),
-    pro_active: pro.has(r.user_id),
-  });
+  const decorate = (r: Snapshot) => {
+    const earned = (r.user_id && badges.get(r.user_id)) || { badges: [], badge_count: 0 };
+    const pro_active = r.user_id !== null && pro.has(r.user_id);
+    // Preserve the compact agent response used by existing clients. New
+    // comparison fields are opt-in, including for the off-page viewer.
+    if (agent && !includeTools) {
+      const { rank, user_id, is_public, is_anonymous, display_name, avatar_url, total_tokens } = r;
+      return { rank, user_id, is_public, is_anonymous, display_name, avatar_url, total_tokens,
+        badge_count: earned.badge_count, pro_active, estimated_cost_usd: null };
+    }
+    return {
+      ...r,
+      ...(includeTools ? { tool_tokens: r.tool_tokens ? JSON.parse(r.tool_tokens) : null } : {}),
+      ...earned,
+      pro_active,
+    };
+  };
   return reportJson({
+    ...(agent ? { agent } : {}),
+    ...(includeTools ? { tools: batch[batch.length - 1].results } : {}),
     entries: visible.map((r) => ({
       ...decorate(r),
       is_me: my?.user_id === r.user_id,
     })),
-    me: my ? decorate(my) : null,
+    me: my ? { ...decorate(my), ...(agent ? { is_me: true } : {}) } : null,
     total_entries: total,
     total_pages: Math.ceil(total / limit),
     from: from_day,
     to: to_day,
-    generated_at: all[0]?.generated_at ?? me?.generated_at ?? null,
+    generated_at: stamp ?? visible[0]?.generated_at ?? my?.generated_at ?? null,
   });
 }
+
+// Public Agent rankings use the same source groups as report-refresh. Never use
+// a request value as a SQL identifier.
+const agentColumns = new Map([
+  ["codex", "gpt_tokens"],
+  ["claude", "claude_tokens"],
+  ["gemini", "gemini_tokens"],
+  ["cursor", "cursor_tokens"],
+  ["kiro", "kiro_tokens"],
+  ["copilot", "copilot_tokens"],
+  ["kimi", "kimi_tokens"],
+  ["opencode", "opencode_tokens"],
+  ["openclaw", "openclaw_tokens"],
+  ["hermes", "hermes_tokens"],
+  ["other", "other_tokens"],
+]);

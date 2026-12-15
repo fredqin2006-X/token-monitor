@@ -1,4 +1,4 @@
-import { isLocalDashboardHost } from "./host-mode.ts";
+import { isLocalDashboardHost } from "./host-mode.mjs";
 
 export function normalizeAccessToken(token) {
   if (typeof token !== "string") return null;

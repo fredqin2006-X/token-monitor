@@ -1,4 +1,5 @@
-import { isLocalDashboardHost } from "./host-mode.ts";
+import { isLocalDashboardHost } from "./host-mode.mjs";
+export { isLocalDashboardHost };
 
 const KEY_ENABLED = "tokentracker_cloud_sync_enabled";
 const KEY_CHANGED_AT = "tokentracker_cloud_sync_changed_at_ms";
@@ -28,8 +29,6 @@ function clearLegacyStoredDeviceSession(): void {
     /* ignore */
   }
 }
-
-export { isLocalDashboardHost };
 
 /**
  * Cloud sync requires an explicit opt-in. Preserve saved choices and fail

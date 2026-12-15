@@ -118,7 +118,7 @@ export interface SessionRow {
   cost_usd: number;
   cost_source: "provider_reported" | "model_pricing" | "mixed" | null;
   has_allocated_cost?: boolean;
-  usage_precision: "reported" | "reported_incomplete" | "mixed" | "unavailable" | null;
+  usage_precision: "reported" | "reported_incomplete" | "mixed" | "unavailable" | "estimated" | null;
   usage_is_incomplete: boolean;
   cost_is_partial: boolean;
   usage_events: number;

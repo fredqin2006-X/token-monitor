@@ -29,15 +29,17 @@ export function useUsageData({
   cacheKey,
   timeZone,
   tzOffsetMinutes,
+  timeWindow = "",
   now,
   accountView = false,
   accountAccessToken = null,
   accountRevision = 0,
   accountViewResolving = false,
   deviceId = null,
+  profile = null,
 }: any = {}) {
   const useCloud = Boolean(accountView && accountAccessToken);
-  const scopeKey = useCloud ? "cloud" : "local";
+  const scopeKey = useCloud ? "cloud" : timeWindow ? `local.${timeWindow}` : "local";
   const [daily, setDaily] = useState<any[]>([]);
   const [summary, setSummary] = useState<any | null>(null);
   const [rolling, setRolling] = useState<any | null>(null);
@@ -49,7 +51,7 @@ export function useUsageData({
   const tokenReady = isAccessTokenReady(accessToken);
   const cacheAllowed = !guestAllowed && !mockEnabled;
 
-  const deviceScope = deviceId || "all";
+  const deviceScope = `${deviceId || "all"}${profile ? `.p-${profile}` : ""}`;
   const storageKey = (() => {
     if (!cacheKey) return null;
     const host = safeHost(baseUrl) || "default";
@@ -128,8 +130,10 @@ export function useUsageData({
     accountAccessToken,
     accountRevision,
     deviceId,
+    profile,
     timeZone,
     tzOffsetMinutes,
+    timeWindow,
     // These gates change which source is allowed to render. Invalidate an
     // in-flight response when auth/mock/scope resolution changes so a late
     // local response cannot leak into a guest or cloud view.
@@ -173,8 +177,10 @@ export function useUsageData({
               from,
               to,
               device: deviceId,
+              profile: useCloud ? null : profile,
               timeZone,
               tzOffsetMinutes,
+              ...(timeWindow && !useCloud ? { timeWindow } : {}),
             }),
             summaryFetcher({
               baseUrl,
@@ -182,8 +188,10 @@ export function useUsageData({
               from,
               to,
               device: deviceId,
+              profile: useCloud ? null : profile,
               timeZone,
               tzOffsetMinutes,
+              ...(timeWindow && !useCloud ? { timeWindow } : {}),
               rolling: true,
             }),
           ]);
@@ -197,8 +205,10 @@ export function useUsageData({
             from,
             to,
             device: deviceId,
+            profile: useCloud ? null : profile,
             timeZone,
             tzOffsetMinutes,
+            ...(timeWindow && !useCloud ? { timeWindow } : {}),
           });
         }
       } else if (includeSummary) {
@@ -208,8 +218,10 @@ export function useUsageData({
           from,
           to,
           device: deviceId,
+          profile: useCloud ? null : profile,
           timeZone,
           tzOffsetMinutes,
+          ...(timeWindow && !useCloud ? { timeWindow } : {}),
           rolling: true,
         });
       }
@@ -236,8 +248,10 @@ export function useUsageData({
             from,
             to,
             device: deviceId,
+            profile: useCloud ? null : profile,
             timeZone,
             tzOffsetMinutes,
+            ...(timeWindow && !useCloud ? { timeWindow } : {}),
             rolling: true,
           });
           nextSummary = fallback?.totals || null;
@@ -325,6 +339,7 @@ export function useUsageData({
     timeZone,
     to,
     tzOffsetMinutes,
+    timeWindow,
     clearCache,
     writeCache,
     isLocalMode,
@@ -332,6 +347,7 @@ export function useUsageData({
     accountAccessToken,
     accountRevision,
     deviceId,
+    profile,
     beginRequest,
   ]);
 

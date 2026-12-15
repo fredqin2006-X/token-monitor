@@ -10,8 +10,8 @@ const {
   resolveCodebuddyHome,
   resolveCodebuddyProjectFiles,
   resolveCodebuddyDefaultModel,
-  resolveAntigravityBrainDirs,
   listAntigravityTranscriptsWithStatus,
+  findAntigravityTranscript,
   resolveAntigravityDbPath,
   readAntigravityConversationDb,
   normalizeAntigravityTranscriptModel,
@@ -20,7 +20,7 @@ const {
   antigravityContextTokens,
   antigravityValueTokens,
 } = require("./rollout");
-const { discoverT3AntigravityBrainDirs, mergeAntigravityInventories } = require("./antigravity-discovery");
+const { dedupeOrcaAntigravityConversations, discoverAntigravityHostBrainDirs } = require("./antigravity-discovery");
 const {
   normalizePerformance,
   createStreamingPerformanceCollector,
@@ -704,6 +704,7 @@ async function scanAntigravitySessionFile(filePath, { summaryById } = {}) {
     if (dbTurn?.hasUsageMetadata) {
       const uncached = toNonNegativeInt(dbTurn.uncachedInput);
       const cached = toNonNegativeInt(dbTurn.cachedInput);
+      const cacheWrite = toNonNegativeInt(dbTurn.cacheWrite);
       const reasoning = toNonNegativeInt(dbTurn.reasoningOutput);
       let output = 0;
       if (Number.isFinite(dbTurn.textOutput) && dbTurn.textOutput > 0) {
@@ -713,9 +714,10 @@ async function scanAntigravitySessionFile(filePath, { summaryById } = {}) {
       }
       delta.input_tokens = uncached;
       delta.cached_input_tokens = cached;
+      delta.cache_creation_input_tokens = cacheWrite;
       delta.output_tokens = output;
       delta.reasoning_output_tokens = reasoning;
-      delta.total_tokens = uncached + cached + output + reasoning;
+      delta.total_tokens = uncached + cached + cacheWrite + output + reasoning;
       contextTokens = dbContextTokens > 0 ? dbContextTokens : uncached + cached;
     } else if (
       Number.isFinite(Number(parsed.input_tokens)) ||
@@ -877,7 +879,7 @@ async function discoverAntigravityTranscriptFiles({ home = os.homedir(), env = p
       ? path.resolve(home, env.TOKENTRACKER_ANTIGRAVITY_HOME.trim())
       : null;
   const extraBrainDirs = overrideHome ? [path.join(overrideHome, "brain")] : [];
-  const t3Discovery = await discoverT3AntigravityBrainDirs({
+  const hostDiscovery = await discoverAntigravityHostBrainDirs({
     home,
     env: usingMachineHome || hasExplicitEnv ? env : { HOME: home },
     platform: usingMachineHome ? process.platform : "darwin",
@@ -885,9 +887,11 @@ async function discoverAntigravityTranscriptFiles({ home = os.homedir(), env = p
   const listing = await listAntigravityTranscriptsWithStatus(
     geminiHome,
     null,
-    [...extraBrainDirs, ...(t3Discovery.brainDirs || [])],
+    [...extraBrainDirs, ...hostDiscovery.brainDirs],
   );
-  return mergeAntigravityInventories([listing]);
+  const files = dedupeOrcaAntigravityConversations([...new Set(listing.files)], new Set());
+  const transcripts = await Promise.all(files.map((file) => findAntigravityTranscript(file).catch(() => null)));
+  return transcripts.filter(Boolean).map(({ path: transcriptPath }) => transcriptPath);
 }
 
 function discoverCodebuddyJsonlFiles({ home = os.homedir(), env = process.env, homedir = os.homedir } = {}) {
@@ -1108,13 +1112,13 @@ async function computeProjectTokenRates({
   ]);
 
   const byHash = new Map();
-  for (const row of browserSessions) {
+  for (const row of [...browserSessions, ...codebuddyRows, ...antigravityRows]) {
     if (!row || finite(row.total_tokens) <= 0) continue;
-    byHash.set(row.session_hash, row);
-  }
-  for (const row of [...codebuddyRows, ...antigravityRows]) {
-    if (!row || finite(row.total_tokens) <= 0) continue;
-    byHash.set(row.session_hash, row);
+    // The analytics index and live scanner use different hashes for Antigravity.
+    const key = row.source === "antigravity" && row.session_id
+      ? `antigravity:${row.session_id}`
+      : row.session_hash;
+    byHash.set(key, row);
   }
 
   const allSessions = [...byHash.values()];

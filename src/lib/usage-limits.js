@@ -27,7 +27,8 @@ const {
   fetchCursorSandAccessStatus,
   fetchCursorSandUsageStatus,
 } = require("./cursor-config");
-const { fetchGrokLimits, grokTokenSubject, loadGrokAuthEntry } = require("./grok-limits");
+const { normalizeCursorSubject } = require("./cursor-login");
+const { fetchGrokLimits } = require("./grok-limits");
 const {
   createLimitsCache,
   parseTimeMs,
@@ -45,6 +46,7 @@ const { fetchWorkbuddyLimits, fetchWorkbuddyAiLimits } = require("./workbuddy-li
 const { creditCacheExpiresAtMs, creditReadingWithProvenance, currentCreditReading, fetchCustomCreditLimits, readCreditLimitsConfig } = require("./custom-credits");
 const { fetchDeepseekLimits } = require("./deepseek-limits");
 const { fetchVpsClaudeLimits, mapClaudeUsageBody } = require("./vps-claude");
+const { fetchMuseLimits, readMuseAuthMetadata } = require("./muse-limits");
 const { fetchProviderServiceStatus } = require("./provider-status");
 const { antigravityStatuslineExpiresAt } = require("./antigravity-statusline");
 const { fetchAntigravityLimits } = require("./antigravity-cli-limits");
@@ -55,6 +57,7 @@ const {
   runCommand,
   whichBinary,
   isBinaryAvailable,
+  commonGlobalBinDirectories,
 } = require("./command-runner");
 
 const execFileAsync = promisify(cp.execFile);
@@ -1091,7 +1094,7 @@ const USAGE_LIMITS_PROVIDER_IDS = Object.freeze([
   "claude", "codex", "cursor", "gemini", "kimi", "kiro", "grok",
   "copilot", "antigravity", "zcode", "opencodeGo", "commandCode",
   "qoder", "qoderCn", "codingPlan", "agentPlan", "devin",
-  "workbuddy", "workbuddyAi", "deepseek", "customCredits", "claudeVps",
+  "workbuddy", "workbuddyAi", "deepseek", "muse", "customCredits", "claudeVps",
 ]);
 
 // Normalize a caller-supplied hidden-provider list (array, Set, or
@@ -1750,7 +1753,7 @@ async function fetchCodexResetCreditList(fetchImpl, headers, timeoutMs = CODEX_R
 
 async function fetchCodexUsageLimits(
   accessToken,
-  { fetchImpl = fetch, accountId = null, providerTimeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS } = {},
+  { fetchImpl = fetch, accountId = null, providerTimeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS, includeResetBank = true } = {},
 ) {
   const headers = {
     Authorization: `Bearer ${accessToken}`,
@@ -1767,6 +1770,7 @@ async function fetchCodexUsageLimits(
     .then(() => fetchImpl("https://chatgpt.com/backend-api/wham/usage", {
       method: "GET",
       headers,
+      redirect: "error",
     }))
     .then(async (res) => {
       // 401/403/404 from wham means "no usage data available for this auth state" — render
@@ -1797,7 +1801,7 @@ async function fetchCodexUsageLimits(
     ? providerTimeoutMs - (performance.now() - startedAtMs)
     : CODEX_RESET_CREDIT_LIST_TIMEOUT_MS;
   const resetCreditListTimeoutMs = codexResetCreditListTimeoutMs(remainingProviderBudgetMs);
-  if (resetCreditListTimeoutMs > 0) {
+  if (includeResetBank && resetCreditListTimeoutMs > 0) {
     const resetCreditsList = await fetchCodexResetCreditList(
       fetchImpl,
       headers,
@@ -1809,6 +1813,7 @@ async function fetchCodexUsageLimits(
   }
   return {
     upstream_status: usage.status,
+    plan_type: body.plan_type,
     ...normalizeCodexRateWindows(body.rate_limit || {}),
     credit_window: normalizeCodexCreditWindow(body.spend_control?.individual_limit),
     ...normalizeCodexSparkRateWindows(body.additional_rate_limits),
@@ -1899,15 +1904,18 @@ function normalizeCursorUsageSummary(body) {
  * Grok Bot limit of its own, separate from the SuperGrok pool and with its own
  * reset, so the Sand bar normally stays. It is hidden only when it is
  * indistinguishable from the Grok pool, so the same numbers are not drawn
- * twice: Grok billing lists a GrokBot product share, and the two windows reset
- * at the same instant and sit within a point of each other.
+ * twice: either Grok billing lists a GrokBot product share, or Grok Build 2.0
+ * is authenticated as the same Cursor account, and the two windows reset at
+ * the same instant and sit within a point of each other.
  */
-function cursorSandDuplicatesGrokPool(cursor, grok) {
+function cursorSandDuplicatesGrokPool(cursor, grok, { sameAccount = false } = {}) {
   const sand = cursor?.quaternary_window;
   const pool = grok?.primary_window;
   if (!sand || !pool || cursor?.error || grok?.error) return false;
   const products = Array.isArray(grok.products) ? grok.products : [];
-  if (!products.some((entry) => entry?.product === "GrokBot" && entry.window)) return false;
+  if (!sameAccount && !products.some((entry) => entry?.product === "GrokBot" && entry.window)) {
+    return false;
+  }
   const sandReset = Date.parse(sand.reset_at || "");
   const poolReset = Date.parse(pool.reset_at || "");
   // Same instant. Two seconds covers one side dropping milliseconds.
@@ -3405,11 +3413,27 @@ async function fetchCopilotLimits({
   }
 }
 
+// Like statBinaryInDirs, but skips regular files without execute permission so
+// a stale non-executable copy earlier in the search order cannot shadow a
+// working kiro-cli later on.
+function findExecutableInDirs(binary, searchDirs) {
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, binary);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch (_error) {}
+  }
+  return null;
+}
+
 async function fetchKiroLimits({
   commandRunner,
   now = new Date(),
   platform = process.platform,
   home = os.homedir(),
+  globalBinDirs,
 } = {}) {
   // Identity captured BEFORE the CLI runs: if the account switches while
   // /usage is in flight, the write side can compare against a fresh read and
@@ -3417,7 +3441,18 @@ async function fetchKiroLimits({
   // login. Internal marker — stripped before the payload is served.
   const cacheIdentity = resolveKiroAuthIdentity({ home });
   const trackedCredits = readKiroCreditsSummary({ home });
-  const binaryPath = await whichBinary("kiro-cli", { commandRunner });
+  // Finder/login-item launches of TokenTracker.app inherit a minimal PATH
+  // (/usr/bin:/bin:...), so `which kiro-cli` misses installs in ~/.local/bin.
+  // The fallback below probes the common global bin directories.
+  let binaryPath = await whichBinary("kiro-cli", { commandRunner });
+  if (!binaryPath && process.platform !== "win32") {
+    // Windows keeps the previous `where`-only lookup: the fallback there can
+    // pick an extensionless or .cmd shim that a direct spawn cannot launch.
+    const searchDirs = Array.isArray(globalBinDirs)
+      ? globalBinDirs
+      : commonGlobalBinDirectories({ home });
+    binaryPath = findExecutableInDirs("kiro-cli", searchDirs);
+  }
   if (!binaryPath) {
     return trackedCredits
       ? { configured: true, error: null, cache_identity: cacheIdentity, ...trackedCredits }
@@ -3692,6 +3727,8 @@ function writeClaudeLimitsCache(limits, { home, nowMs = Date.now() } = {}) {
 const codexLimitsCache = createLimitsCache({
   file: CODEX_LIMITS_CACHE_FILE,
   key: "codex",
+  identityField: "account_key",
+  identityRequired: true,
   maxAgeMs: CODEX_LIMITS_CACHE_MAX_AGE_MS,
   fields: {
     plan_type: "string",
@@ -3701,12 +3738,12 @@ const codexLimitsCache = createLimitsCache({
   resetTimeMode: "unix-seconds",
 });
 
-function readCodexLimitsCache({ home, nowMs = Date.now(), maxAgeMs } = {}) {
-  return codexLimitsCache.read({ home, nowMs, maxAgeMs });
+function readCodexLimitsCache({ home, nowMs = Date.now(), maxAgeMs, identity } = {}) {
+  return codexLimitsCache.read({ home, nowMs, maxAgeMs, identity });
 }
 
 function writeCodexLimitsCache(limits, { home, nowMs = Date.now() } = {}) {
-  codexLimitsCache.write(limits, { home, nowMs });
+  codexLimitsCache.write(limits, { home, nowMs, identity: limits.account_key });
 }
 
 const opencodeGoLimitsCache = createLimitsCache({
@@ -3859,18 +3896,6 @@ const grokLimitsCache = createLimitsCache({
   identityField: "identity",
   identityRequired: true,
 });
-
-// Failure-only identity re-derivation for the cache fallback: when the provider
-// slot's result was produced by the outer timeout race, the fetcher's own
-// identity field is lost, so read auth.json once to learn who we are serving for.
-// Opaque tokens yield null → the read is refused (fail-closed, see above).
-function resolveGrokCacheIdentity({ home, env } = {}) {
-  try {
-    return grokTokenSubject(loadGrokAuthEntry({ home, env })?.entry?.key);
-  } catch (_error) {
-    return null;
-  }
-}
 
 // Failure-only identity re-derivation for the cache fallback: when the provider slot's
 // result was produced by the outer timeout race, the fetcher's identity field is lost,
@@ -4256,12 +4281,25 @@ async function getUsageLimits(options = {}) {
       || ((!hiddenSet.has("qoder") && raced.account?.unresolved?.QODER === true)
         || (!hiddenSet.has("qoderCn") && raced.account?.unresolved?.QODER_CN === true));
   }
+  // Bind both the aggregate and the fetch to a single auth snapshot. A switch
+  // must not reuse the previous account's pending request or two-minute cache.
+  const codexAuth = hiddenSet.has("codex") ? null : await readCodexAuthBundle({ home: options.home, env });
+  const codexAccountKey = codexAuth?.accountId
+    ? crypto.createHash("sha256").update(codexAuth.accountId).digest("hex").slice(0, 24)
+    : null;
+  // Muse disk reads are account-bound. Keep aggregate cache hits and
+  // in-flight joins just as narrow, without touching a hidden provider.
+  const museAccount = hiddenSet.has("muse") ? null : readMuseAuthMetadata({ home: options.home, env });
+  const museKey = museAccount?.present
+    ? `${museAccount.identity || "unidentified"}:${museAccount.subsActive}` : "";
   const requestInvalidated = cacheGeneration !== usageLimitsCacheGeneration;
   // When identity lookup times out, do not reuse another account's empty-key
   // aggregate, and do not hand the provider a null "already loaded" snapshot.
   // The provider finishes credential resolution under its own deadline.
   const selection = usageLimitsSelectionKey({ ...options, env }) + (customOrigin ? `-claude:${customOrigin}` : "")
     + (creditKey ? `-credits:${creditKey}` : "")
+    + (codexAccountKey ? `-codex:${codexAccountKey}` : "")
+    + (museKey ? `-muse:${museKey}` : "")
     + (qoderIdentityUnresolved
       ? `-qoder:unresolved:${process.hrtime.bigint()}`
       : (qoderAccount.key ? `-qoder:${qoderAccount.key}` : ""));
@@ -4503,6 +4541,9 @@ async function getUsageLimits(options = {}) {
     // still binds this poll's Qoder cookie/site partition.
     liveEnv: options.env ?? process.env,
     claudeBackend,
+    codexAuth,
+    codexAccountKey,
+    museAccount,
     customCreditsConfig,
     selectionKey: selection,
     cacheGeneration,
@@ -4540,12 +4581,16 @@ async function fetchUsageLimitsUncached({
   forceRefresh = false,
   devinEnabled = false,
   allowCodexPlus = false,
+  globalBinDirs,
   // Provider visibility gate (#956): ids to skip entirely — no upstream call,
   // no credential read, no subprocess, no cache read/write. Null/empty means
   // "fetch every configured provider" (the legacy behavior clients that don't
   // send the parameter keep getting).
   hiddenProviders = null,
   claudeBackend = null,
+  codexAuth,
+  codexAccountKey,
+  museAccount,
   customCreditsConfig = null,
   // Generation captured by getUsageLimits before the fetch began. A provider
   // key save bumps it, and this fetch must then stop at returning its own
@@ -4585,16 +4630,13 @@ async function fetchUsageLimitsUncached({
   // these upfront token/subscription probes are the first file and keychain
   // touches of the Claude/Codex chains, so they are gated here and every
   // downstream step keys off the resulting null token.
-  const [claudeOauth, claudeSubscription, codexAuth] = await Promise.all([
+  const [claudeOauth, claudeSubscription] = await Promise.all([
     hiddenSet.has("claude") || customClaudeBackend
       ? Promise.resolve(null)
       : Promise.resolve().then(() => readClaudeCodeOauthToken({ platform, securityRunner, home, nowMs })),
     hiddenSet.has("claude") || customClaudeBackend
       ? Promise.resolve(null)
       : Promise.resolve().then(() => detectClaudeCodeSubscriptionDetails({ platform, securityRunner, home })),
-    hiddenSet.has("codex")
-      ? Promise.resolve(null)
-      : readCodexAuthBundle({ home, env }),
   ]);
   const claudeToken = claudeOauth?.accessToken || null;
   const claudeTokenExpiresAtMs = claudeOauth?.expiresAtMs ?? null;
@@ -4653,6 +4695,9 @@ async function fetchUsageLimitsUncached({
     : null;
 
   const providerFetch = withFetchTimeout(fetchImpl, providerTimeoutMs);
+  // The outer timeout must use the actual in-flight identity. Rereading
+  // auth.json could select a Cursor account already rejected by the exchange.
+  let grokIdentity = null;
   // What a hidden provider's Promise.all slot resolves to. Both shapes flow
   // through the same assembly branches as a genuinely unconfigured provider —
   // the CommandCode/Devin fulfilled branches keep the value verbatim, the
@@ -4662,7 +4707,7 @@ async function fetchUsageLimitsUncached({
   // (#956).
   const hiddenSentinel = Promise.resolve({ configured: false });
   const hiddenSettled = Promise.resolve({ status: "fulfilled", value: { configured: false } });
-  const [claudeResult, claudeVps, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, customCredits, claudeServiceStatus] = await Promise.all([
+  const [claudeResult, claudeVps, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, devinRaw, workbuddy, workbuddyAi, deepseek, muse, customCredits, claudeServiceStatus] = await Promise.all([
     claudeToken && !freshClaudeCache && !claudeRetryAtMs
       ? withProviderTimeout(fetchClaudeUsageLimits(claudeToken, { fetchImpl: providerFetch, maxAttempts: 1 }), "Claude", providerTimeoutMs).then(
           (value) => ({ status: "fulfilled", value }),
@@ -4705,7 +4750,7 @@ async function fetchUsageLimitsUncached({
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     hiddenSet.has("gemini") ? hiddenSentinel : withProviderTimeout(fetchGeminiLimits({ home, env, fetchImpl: providerFetch, commandRunner }), "Gemini", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
-    hiddenSet.has("kiro") ? hiddenSentinel : fetchKiroLimits({ commandRunner, now, platform, home }),
+    hiddenSet.has("kiro") ? hiddenSentinel : fetchKiroLimits({ commandRunner, now, platform, home, globalBinDirs }),
     hiddenSet.has("antigravity") ? hiddenSentinel
       : env.TOKENTRACKER_DISABLE_ANTIGRAVITY_QUOTA === "1" ? { configured: false, limits_status: "disabled" }
       : withAbortableProviderTimeout(
@@ -4723,8 +4768,11 @@ async function fetchUsageLimitsUncached({
         ).catch(() => ({ configured: false, limits_status: "unavailable" })),
     hiddenSet.has("copilot") ? hiddenSentinel : withProviderTimeout(fetchCopilotLimits({ home, env, fetchImpl: providerFetch, platform, securityRunner }), "GitHub Copilot", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
-    hiddenSet.has("grok") ? hiddenSentinel : withProviderTimeout(fetchGrokLimits({ home, env, fetchImpl: providerFetch, timeoutMs: providerTimeoutMs }), "Grok Build", providerTimeoutMs)
-      .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    hiddenSet.has("grok") ? hiddenSentinel : withProviderTimeout(fetchGrokLimits({
+      home, env, fetchImpl: providerFetch, timeoutMs: providerTimeoutMs,
+      onIdentity: (identity) => { grokIdentity = identity; },
+    }), "Grok Build", providerTimeoutMs)
+      .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error", cache_identity: grokIdentity })),
     hiddenSet.has("zcode") ? hiddenSentinel : withProviderTimeout(fetchZcodeLimits({ home, env, fetchImpl: providerFetch, providerTimeoutMs }), "ZCode", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     // OpenCode Go: authoritative subscription windows come from the dashboard
@@ -4922,6 +4970,25 @@ async function fetchUsageLimitsUncached({
       "DeepSeek",
       providerTimeoutMs,
     ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    // Muse Code (Meta AI): rolling 5h + weekly subscription quota via the
+    // user's own local `muse` binary (`muse usage --json`). Spawn-free when
+    // Muse Code is not installed; disk-cache fallback lives in muse-limits.js.
+    hiddenSet.has("muse") ? hiddenSentinel : withAbortableProviderTimeout(
+      (signal) => fetchMuseLimits({
+        expectedAccount: museAccount,
+        commandRunner,
+        home,
+        trackerDir,
+        env,
+        nowMs,
+        injectedNowMs,
+        platform,
+        signal,
+        providerTimeoutMs,
+      }),
+      "Muse Code",
+      providerTimeoutMs,
+    ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     hiddenSet.has("customCredits") ? hiddenSentinel : fetchCustomCreditLimits({
       config: customCreditsConfig, fetchImpl: providerFetch, nowMs: injectedNowMs,
     }),
@@ -5060,7 +5127,6 @@ async function fetchUsageLimitsUncached({
       stale: false,
       cached_at: new Date(nowMs).toISOString(),
     };
-    writeCodexLimitsCache(codex, { home, nowMs });
   } else if (codexRefreshRequiresReauth) {
     // Refresh token is dead — the user must re-run `codex` to log in again. Surface a
     // specific, actionable message rather than the generic "Fetch failed", but only
@@ -5074,7 +5140,7 @@ async function fetchUsageLimitsUncached({
     // Live fetch failed or timed out (Codex hits chatgpt.com fresh every poll with no
     // rate-limit cooldown, so a slow network shows up here often). Serve the last successful
     // read so the bars stay visible instead of a red error, mirroring the Claude stale path.
-    const cached = readCodexLimitsCache({ home, nowMs });
+    const cached = readCodexLimitsCache({ home, nowMs, identity: codexAccountKey });
     if (cached) {
       codex = cached;
     } else {
@@ -5088,6 +5154,11 @@ async function fetchUsageLimitsUncached({
     const plan = limits.plan_type === "prolite" ? "pro lite" : limits.plan_type;
     return withPlanLabel(limits, plan, "Codex");
   });
+
+  if (codexAccountKey) {
+    codex.account_key = codexAccountKey;
+    if (codexLiveUsageSucceeded) writeCodexLimitsCache(codex, { home, nowMs });
+  }
 
   // OpenCode Go: persist last successful windows so a transient timeout/5xx
   // (common on GFW-affected routes to opencode.ai) serves stale bars instead of
@@ -5218,6 +5289,7 @@ async function fetchUsageLimitsUncached({
   // "fetch failed" (mirrors Codex / Claude / OpenCode Go). A session-expiry error
   // (401/403 — "re-login in Cursor") is actionable and must not be hidden behind
   // stale cache, so it passes through untouched.
+  let cursorIdentity = cursor.cache_identity;
   const cursorWithCache = await withLimitsCacheFallback(cursor, {
     cache: cursorLimitsCache,
     nowMs,
@@ -5230,9 +5302,10 @@ async function fetchUsageLimitsUncached({
     resolveWriteIdentity: (slot) => typeof slot.cache_identity === "string"
       ? slot.cache_identity
       : resolveCursorCacheIdentity({ home, env }),
-    resolveReadIdentity: () => typeof cursor.cache_identity === "string"
-      ? cursor.cache_identity
-      : resolveCursorCacheIdentity({ home, env, trackerDir }),
+    resolveReadIdentity: () => {
+      if (typeof cursorIdentity !== "string") cursorIdentity = resolveCursorCacheIdentity({ home, env, trackerDir });
+      return cursorIdentity;
+    },
     passthrough: (slot) => slot.auth_error === true,
   });
 
@@ -5255,15 +5328,29 @@ async function fetchUsageLimitsUncached({
     resolveWriteIdentity: (slot) => typeof slot.cache_identity === "string"
       ? slot.cache_identity
       : null,
-    // Re-derive from auth.json: the timeout race strips the fetcher's own
-    // identity field.
-    resolveReadIdentity: () => typeof grok.cache_identity === "string"
-      ? grok.cache_identity
-      : resolveGrokCacheIdentity({ home, env }),
+    resolveReadIdentity: () => typeof grok.cache_identity === "string" ? grok.cache_identity : null,
     passthrough: (slot) => slot.auth_error === true,
   });
 
-  const cursorLimits = cursorSandDuplicatesGrokPool(cursorWithCache, grokWithCache)
+  // Only touch Cursor/Grok credential stores for Sand dedup when both
+  // providers are visible and actually produced error-free windows that could
+  // duplicate each other (#956 hiddenProviders contract).
+  const canDedupCursorSand =
+    !hiddenSet.has("cursor")
+    && !hiddenSet.has("grok")
+    && Boolean(cursorWithCache?.quaternary_window)
+    && Boolean(grokWithCache?.primary_window)
+    && !cursorWithCache?.error
+    && !grokWithCache?.error;
+  let sameCursorAccount = false;
+  if (canDedupCursorSand) {
+    const cursorDedupId = normalizeCursorSubject(cursorIdentity) || cursorIdentity;
+    const grokDedupId = normalizeCursorSubject(grok.cache_identity) || grok.cache_identity;
+    sameCursorAccount = Boolean(cursorDedupId && grokDedupId && cursorDedupId === grokDedupId);
+  }
+  const cursorLimits = canDedupCursorSand && cursorSandDuplicatesGrokPool(cursorWithCache, grokWithCache, {
+    sameAccount: sameCursorAccount,
+  })
     ? { ...cursorWithCache, quaternary_window: null }
     : cursorWithCache;
 
@@ -5454,6 +5541,7 @@ async function fetchUsageLimitsUncached({
     // stamps cached_at/stale on both its live and last-good paths, so pass it
     // through verbatim like grok.
     deepseek,
+    muse: withPlanLabel(muse, muse?.plan_label, "Muse Code"),
     customCredits,
   };
 
@@ -5617,6 +5705,7 @@ function publicUsageLimitsSnapshot(data) {
 
 module.exports = {
   getUsageLimits,
+  fetchCodexUsageLimits,
   publicUsageLimitsSnapshot,
   normalizePlanLabel,
   normalizeHiddenProviders,
@@ -5657,5 +5746,6 @@ module.exports = {
   fetchQoderCnLimits,
   fetchWorkbuddyLimits,
   fetchWorkbuddyAiLimits,
+  fetchMuseLimits,
   withWorkbuddyProviderTimeout,
 };

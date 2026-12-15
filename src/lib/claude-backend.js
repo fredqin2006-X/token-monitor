@@ -1,5 +1,6 @@
 // Local-only accounting provenance. Never infer historical routing from current config.
 const fs = require("node:fs");
+const { baseSource } = require("./profile-source");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
@@ -300,7 +301,7 @@ function mergeBackendUsage(target, delta) {
 function hasUnknownBackendCost(row) {
   // Known Safe Code subscription aliases use the configured model list-price estimate.
   if (/^safecode-cloudcli-(?:opus|sonnet|context-1m\/sonnet)$/i.test(row?.model || "")) return false;
-  return row?.source === "claude" && row.backend_usage?.some((p) => p.backend === "custom" && p.total_tokens > 0);
+  return baseSource(row?.source) === "claude" && row.backend_usage?.some((p) => p.backend === "custom" && p.total_tokens > 0);
 }
 function readCustomBackend({ home, env = process.env }) {
   // Current configuration is ONLY for the limits card, never usage attribution.

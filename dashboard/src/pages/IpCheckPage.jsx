@@ -1,3 +1,4 @@
+import { Control, useCanvasControls } from "../ui/components/GlassControls.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import { copy } from "../lib/copy";
 import { isLocalDashboardHost } from "../lib/host-mode";
@@ -19,8 +20,9 @@ import { isLocalDashboardHost } from "../lib/host-mode";
 // IP (a cloud proxy would report the server's IP, which is useless here).
 // `/claude/status.json` lacks CORS; that one call degrades gracefully (the
 // page already wraps every fetch in try/catch + timeout).
-const IPCHECK_IS_LOCAL = isLocalDashboardHost();
-const PROXY = IPCHECK_IS_LOCAL ? "/proxy/ipcheck" : "https://ip.net.coffee";
+function getIpCheckProxyBase() {
+  return isLocalDashboardHost() ? "/proxy/ipcheck" : "https://ip.net.coffee";
+}
 const IP_HISTORY_KEY = "claude_ip_history";
 const IP_HISTORY_MAX = 6;
 
@@ -103,11 +105,12 @@ function flagImg(cc) {
   // Anything else (upstream injection attempt, bogus values) → no image.
   if (!/^[a-zA-Z]{2}$/.test(cc)) return "";
   const low = cc.toLowerCase();
+  const proxyBase = getIpCheckProxyBase();
   const src = low === "cn"
-    ? `${PROXY}/favicons/cn.png`
+    ? `${proxyBase}/favicons/cn.png`
     : low === "tw"
-      ? `${PROXY}/favicons/flags/tw.png`
-      : `${PROXY}/favicons/flags/${low}.png`;
+      ? `${proxyBase}/favicons/flags/tw.png`
+      : `${proxyBase}/favicons/flags/${low}.png`;
   return `<img src="${src}" alt="${low}" class="inline-block h-4 w-auto align-[-2px]" onerror="this.onerror=null;this.style.display='none'">`;
 }
 
@@ -168,6 +171,7 @@ const TAG_CLASSES = {
 export default function IpCheckPage() {
   const containerRef = useRef(null);
   const [maskOn, setMaskOn] = useState(false);
+  const controls = useCanvasControls();
 
   useEffect(() => {
     const root = containerRef.current;
@@ -449,7 +453,7 @@ export default function IpCheckPage() {
       if (isIPv6(ip)) showIPv6Warning();
       ipEl.innerHTML = `${locHint ? flagImg(locHint) + ' ' : ""}${linkIP(ip)}`;
       try {
-        const r = await fetch(`${PROXY}/api/geoip/${ip}`, { signal: AbortSignal.timeout(5000) });
+        const r = await fetch(`${getIpCheckProxyBase()}/api/geoip/${ip}`, { signal: AbortSignal.timeout(5000) });
         if (r.ok) {
           const g = await r.json();
           const geo = [g.country, g.region, g.city, g.isp].filter(Boolean).join(" · ");
@@ -667,7 +671,7 @@ export default function IpCheckPage() {
       let dnsServers = [];
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const r = await fetch(`${PROXY}/api/dns/result/${token}`, { signal: AbortSignal.timeout(3000) });
+          const r = await fetch(`${getIpCheckProxyBase()}/api/dns/result/${token}`, { signal: AbortSignal.timeout(3000) });
           if (r.ok) {
             const data = await r.json();
             dnsServers = data.dns_servers || [];
@@ -688,7 +692,7 @@ export default function IpCheckPage() {
       for (const ip of dnsServers) {
         let geo = null;
         try {
-          const r = await fetch(`${PROXY}/api/geoip/${ip}`, { signal: AbortSignal.timeout(3000) });
+          const r = await fetch(`${getIpCheckProxyBase()}/api/geoip/${ip}`, { signal: AbortSignal.timeout(3000) });
           if (r.ok) geo = await r.json();
         } catch { /* geo enrichment is optional */ }
         const cc = geo?.country_code || "";
@@ -761,7 +765,7 @@ export default function IpCheckPage() {
       let html = row(t.udpStatus, isLeaked ? tag(t.udpLeaked, "warn") : tag(t.udpNoLeak, "safe"));
       let showFlag = "", showCountry = "";
       try {
-        const r = await fetch(`${PROXY}/api/geoip/${showIP}`, { signal: AbortSignal.timeout(5000) });
+        const r = await fetch(`${getIpCheckProxyBase()}/api/geoip/${showIP}`, { signal: AbortSignal.timeout(5000) });
         if (r.ok) { const g = await r.json(); showFlag = g.country_code || ""; showCountry = g.country || ""; }
       } catch { /* geo enrichment is optional */ }
       const ipValue = `${flagImg(showFlag)} <span class="${isLeaked ? "text-amber-600 dark:text-amber-400 font-medium" : ""}">${displayIP(showIP)}</span>${matchesClaude ? "" : isLeaked ? " " + tag(t.udpAnomaly, "warn") : ""}`;
@@ -803,7 +807,7 @@ export default function IpCheckPage() {
         }
       });
       try {
-        const statusResp = await fetch(`${PROXY}/claude/status.json`, { signal: AbortSignal.timeout(3000) });
+        const statusResp = await fetch(`${getIpCheckProxyBase()}/claude/status.json`, { signal: AbortSignal.timeout(3000) });
         if (statusResp.ok) {
           const st = await statusResp.json();
           const ind = st.overall_indicator || "none";
@@ -1009,7 +1013,7 @@ export default function IpCheckPage() {
         if (isIPv6(state.ip)) showIPv6Warning();
         if (ipAddrEl) ipAddrEl.innerHTML = linkIP(state.ip);
         try {
-          const r = await fetch(`${PROXY}/api/geoip/${state.ip}`, { signal: AbortSignal.timeout(5000) });
+          const r = await fetch(`${getIpCheckProxyBase()}/api/geoip/${state.ip}`, { signal: AbortSignal.timeout(5000) });
           if (r.ok) {
             const g = await r.json();
             const cc = (g.country_code || "").toLowerCase();
@@ -1033,8 +1037,8 @@ export default function IpCheckPage() {
         if (isIPv6(claudeIp)) showIPv6Warning();
         if (ipAddrEl) ipAddrEl.innerHTML = `${flagImg(claude.loc || "")} ${linkIP(claudeIp)}`;
         const [riskResp, geoResp] = await Promise.allSettled([
-          fetch(`${PROXY}/api/iprisk/${claudeIp}`, { signal: AbortSignal.timeout(10000) }),
-          fetch(`${PROXY}/api/geoip/${claudeIp}`, { signal: AbortSignal.timeout(5000) }),
+          fetch(`${getIpCheckProxyBase()}/api/iprisk/${claudeIp}`, { signal: AbortSignal.timeout(10000) }),
+          fetch(`${getIpCheckProxyBase()}/api/geoip/${claudeIp}`, { signal: AbortSignal.timeout(5000) }),
         ]);
         let geoOk = false;
         if (geoResp.status === "fulfilled" && geoResp.value.ok) {
@@ -1117,7 +1121,7 @@ export default function IpCheckPage() {
                 {copy("ipcheck.page.subtitle")}
               </p>
             </div>
-            <label className="shrink-0 inline-flex items-center gap-2.5 cursor-pointer select-none group">
+            <label className="tt-ip-mask shrink-0 inline-flex items-center gap-2.5 cursor-pointer select-none group">
               <div className="text-oai-gray-400 group-hover:text-oai-gray-600 dark:text-oai-gray-500 dark:group-hover:text-oai-gray-300 transition-colors duration-200">
                 {maskOn ? (
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4.5 w-4.5 animate-scale-up-fade">
@@ -1136,16 +1140,20 @@ export default function IpCheckPage() {
               <span className="text-xs font-medium text-oai-gray-500 group-hover:text-oai-gray-700 dark:text-oai-gray-400 dark:group-hover:text-oai-gray-200 transition-colors duration-200">
                 {copy("ipcheck.mask.toggle")}
               </span>
-              <span className="relative inline-block w-9 h-5">
-                <input
-                  type="checkbox"
-                  checked={maskOn}
-                  onChange={(e) => handleMaskToggle(e.target.checked)}
-                  className="peer sr-only"
-                />
-                <span className="absolute inset-0 rounded-full bg-oai-gray-200 dark:bg-oai-gray-800 peer-checked:bg-oai-brand-500 transition-colors duration-200" />
-                <span className="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-4" />
-              </span>
+              {controls ? (
+                <controls.Switch label="" size="sm" checked={maskOn} onChange={handleMaskToggle} />
+              ) : (
+                <span className="relative inline-block w-9 h-5">
+                  <input
+                    type="checkbox"
+                    checked={maskOn}
+                    onChange={(e) => handleMaskToggle(e.target.checked)}
+                    className="peer sr-only"
+                  />
+                  <span className="absolute inset-0 rounded-full bg-oai-gray-200 dark:bg-oai-gray-800 peer-checked:bg-oai-brand-500 transition-colors duration-200" />
+                  <span className="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 peer-checked:translate-x-4" />
+                </span>
+              )}
             </label>
           </div>
 
@@ -1157,8 +1165,8 @@ export default function IpCheckPage() {
           {/* IP trio */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <IpHero id="CN" label={copy("ipcheck.ip.cn")} icon={null} className="animate-fade-in-up stagger-1" />
-            <IpHero id="" label={copy("ipcheck.ip.cloudflare")} icon={<img src={`${PROXY}/favicons/cloudflare.webp`} alt="" className="h-4 w-4" />} className="animate-fade-in-up stagger-2" />
-            <IpHero id="Claude" label={copy("ipcheck.ip.claude")} icon={<img src={`${PROXY}/favicons/claude.webp`} alt="" className="h-4 w-4" />} statusDot className="animate-fade-in-up stagger-3" />
+            <IpHero id="" label={copy("ipcheck.ip.cloudflare")} icon={<img src={`${getIpCheckProxyBase()}/favicons/cloudflare.webp`} alt="" className="h-4 w-4" />} className="animate-fade-in-up stagger-2" />
+            <IpHero id="Claude" label={copy("ipcheck.ip.claude")} icon={<img src={`${getIpCheckProxyBase()}/favicons/claude.webp`} alt="" className="h-4 w-4" />} statusDot className="animate-fade-in-up stagger-3" />
           </div>
 
           {/* Trust + Properties + Security */}
@@ -1269,13 +1277,13 @@ function Card({ title, subtitle, action, children, className = "" }) {
 
 function CardAction({ label, onClick }) {
   return (
-    <button
+    <Control
       type="button"
       onClick={onClick}
       className="shrink-0 inline-flex h-7 items-center px-2.5 rounded-md text-xs font-medium text-oai-gray-600 dark:text-oai-gray-300 border border-oai-gray-200 dark:border-oai-gray-700 hover:bg-oai-gray-50 dark:hover:bg-oai-gray-800 hover:text-oai-black dark:hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-oai-brand-500"
     >
       {label}
-    </button>
+    </Control>
   );
 }
 

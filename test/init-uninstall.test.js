@@ -73,6 +73,14 @@ async function runGeneratedNotifyHandler({
   originalSource = "codex",
 }) {
   await fs.mkdir(trackerDir, { recursive: true });
+  // Pre-seed throttle far in the future so notify chaining tests skip detached
+  // sync/npx fallback (20s window). Original-notify chaining runs after the
+  // throttle check, so chaining assertions stay intact.
+  await fs.writeFile(
+    path.join(trackerDir, "sync.throttle"),
+    String(Date.now() + 60 * 60 * 1000),
+    "utf8",
+  );
   const notifyPath = path.join(trackerDir, "notify.cjs");
   await fs.writeFile(
     notifyPath,
@@ -1153,6 +1161,45 @@ test("notify handler chains the independent Acode original notify", async () => 
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("first-run init never restores a replaced dashboard instance or device", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "tt-first-run-instance-"));
+  const restoreHome = withHome(home);
+  t.after(async () => {
+    restoreHome();
+    await fs.rm(home, { recursive: true, force: true });
+  });
+  const trackerDir = path.join(home, ".tokentracker", "tracker");
+  await fs.mkdir(trackerDir, { recursive: true });
+  const configPath = path.join(trackerDir, "config.json");
+  await fs.writeFile(configPath, JSON.stringify({
+    baseUrl: "https://old.example", anonKey: publicAnon,
+    deviceToken: "old-device", deviceTokenBaseUrl: "https://old.example",
+  }));
+
+  // A dashboard save can finish while init is still installing local files:
+  // serve has already bound its listener and returned a successful health check.
+  const read = fs.readFile;
+  let saved = false;
+  t.mock.method(fs, "readFile", async (file, ...args) => {
+    const raw = await read(file, ...args);
+    if (file === configPath && !saved) {
+      saved = true;
+      await fs.writeFile(configPath, JSON.stringify({
+        baseUrl: "https://new.example", anonKey: publicAnon, freshSetting: true,
+      }));
+    }
+    return raw;
+  });
+  t.mock.method(process.stdout, "write", () => true);
+  await cmdInit(["--yes", "--no-auth", "--no-open"]);
+  const config = JSON.parse(await read(configPath, "utf8"));
+  assert.equal(saved, true);
+  assert.equal(config.baseUrl, "https://new.example");
+  assert.equal(config.freshSetting, true);
+  assert.equal(config.deviceToken, undefined);
+  assert.ok(config.installedAt);
 });
 
 test("init preserves existing config fields and custom URLs", async () => {

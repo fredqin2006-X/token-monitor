@@ -17,12 +17,14 @@ const {
   listExcludedSources,
   normalizeUsageScope,
 } = require("./source-metadata");
+const { filterRowsByProfile } = require("./profile-source");
 const { accountSlugFor, fetchAccountUsage, mintAccessToken, invalidateCloudAccountPayloadCache, getCloudAccountSessionGeneration } = require("./cloud-account");
 const { resetCloudDeviceUsage, readCloudUsageReset } = require("./cloud-usage-reset");
 const { createPendingUploadReader, mergeAccountPayload, readUploadStateSync } = require("./account-pending-overlay");
 const { getOrCreateMachineId, computeStableMachineId } = require("./machine-id");
 const { functionUrlFor, fetchFunctionResponse } = require("./function-url");
 const { createCloudDeviceTokenStore } = require("./cloud-device-token");
+const { createCloudLimitsPublisher } = require("./cloud-device-limits");
 const { parseBearerToken } = require("./bearer-token");
 const { t3QuotaSourceConfig, isT3QuotaAuthorized, buildT3QuotaResponse } = require("./t3-quota-source");
 const { writeJsonAtomicSync } = require("./atomic-json");
@@ -746,6 +748,29 @@ function formatPartsDayKey(parts) {
   return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
 }
 
+// Compare local wall-clock labels. This keeps both occurrences of a repeated
+// DST hour and handles fractional offsets without inventing sub-bucket usage.
+function localTimeFilter(url) {
+  const raw = url.searchParams.get("time_window");
+  if (!raw) return null;
+  const [start, end, ...rest] = raw.split("/");
+  const valid = (value, allowMidnight) => {
+    if (!/^\d{4}-\d{2}-\d{2}T(?:(?:[01]\d|2[0-3]):(?:00|30)|24:00)$/.test(value)) return false;
+    if (!allowMidnight && value.endsWith("T24:00")) return false;
+    const date = value.slice(0, 10);
+    const ms = Date.parse(date + "T00:00:00Z");
+    return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date;
+  };
+  if (rest.length || !valid(start, false) || !valid(end, true) || start >= end) return false;
+  const zone = getTimeZoneContext(url);
+  return row => {
+    const parts = getZonedParts(row.hour_start, zone);
+    if (!parts) return false;
+    const time = formatPartsDayKey(parts) + "T" + String(parts.hour).padStart(2, "0") + ":" + String(parts.minute).padStart(2, "0");
+    return time >= start && time < end;
+  };
+}
+
 async function aggregateHourlyByDay(rows, dayKey, timeZoneContext) {
   const byHour = new Map();
   let processed = 0;
@@ -799,12 +824,13 @@ function withUsageScope(payload, scope, excludedSources) {
   return { ...payload, scope, excluded_sources: excludedSources };
 }
 
-async function buildUsageSummaryPayload(rows, url) {
+async function buildUsageSummaryPayload(rows, url, rollingRows = rows) {
   const from = url.searchParams.get("from") || "";
   const to = url.searchParams.get("to") || "";
   const timeZoneContext = getTimeZoneContext(url);
-  const allDaily = await aggregateByDay(rows, timeZoneContext);
-  const daily = allDaily.filter((d) => d.day >= from && d.day <= to);
+  const allDaily = await aggregateByDay(rollingRows, timeZoneContext);
+  const selected = rollingRows === rows ? allDaily : await aggregateByDay(rows, timeZoneContext);
+  const daily = selected.filter((d) => d.day >= from && d.day <= to);
   const totals = daily.reduce(
     (acc, r) => {
       acc.total_tokens += r.total_tokens;
@@ -1073,6 +1099,18 @@ const USAGE_PAYLOAD_BUILDERS = {
 // Sync helper
 // ---------------------------------------------------------------------------
 
+// Only send stable, allowlisted codes to native UI. Match before trimming
+// stderr: a later provider warning can push the first one out of the tail.
+function localSyncWarnings(stderr) {
+  const text = String(stderr || "");
+  const notices = [];
+  if (/^Qoder(?: CN)? \(new\) sync: \d+ session paths? could not be read\b/m.test(text)) {
+    notices.push("qoder_unreadable");
+  }
+  if (/^Cursor sync: /m.test(text)) notices.push("cursor_export_failed");
+  return notices;
+}
+
 function trimOutput(value, max = 4000) {
   const t = String(value || "");
   return t.length <= max ? t : t.slice(t.length - max);
@@ -1114,26 +1152,133 @@ function parseCookieHeader(value) {
   return out;
 }
 
-function isLoopbackHostname(hostname) {
-  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+const LOCAL_HOST_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const PRODUCTION_HOSTNAMES = new Set(["tokentracker.cc", "www.tokentracker.cc"]);
+
+function normalizeHostToken(hostname) {
+  if (typeof hostname !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/.test(hostname)) return null;
+  const raw = hostname.trim().toLowerCase();
+  if (!raw || /[\s@/?#\\]/.test(raw)) return null;
+  if (raw === "::1" || raw === "[::1]") return "::1";
+  if (raw.includes(":")) return null;
+  const h = raw.endsWith(".") ? raw.slice(0, -1) : raw;
+  if (!h || h.startsWith(".") || h.endsWith(".") || h.includes("..") || h.length > 253) return null;
+  return h;
 }
 
-function hasAllowedLoopbackOrigin(headers = {}, env = process.env) {
-  const allowedOrigins = new Set(
-    String(env?.TOKENTRACKER_ALLOWED_ORIGINS || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
-  const candidates = [headers.origin, headers.referer];
-  for (const raw of candidates) {
-    if (raw == null || raw === "") continue;
+function isBuiltinLoopbackHostname(hostname) {
+  const h = normalizeHostToken(hostname);
+  if (!h) return false;
+  if (h === "127.0.0.1" || h === "::1" || h === "localhost") return true;
+  if (!h.endsWith(".localhost")) return false;
+  const prefix = h.slice(0, -".localhost".length);
+  if (!prefix) return false;
+  return prefix.split(".").every((label) => LOCAL_HOST_DNS_LABEL_RE.test(label));
+}
+
+function normalizeLocalHostAlias(value) {
+  const h = normalizeHostToken(value);
+  if (!h) return null;
+  if (PRODUCTION_HOSTNAMES.has(h)) return null;
+  if (/^\d+(?:\.\d+){3}$/.test(h) && h !== "127.0.0.1") return null;
+  if (h === "::1") return "::1";
+  if (!h.split(".").every((label) => LOCAL_HOST_DNS_LABEL_RE.test(label))) return null;
+  return h;
+}
+
+function parseLocalHosts(input) {
+  let items;
+  if (typeof input === "string") {
+    items = input.split(",");
+  } else if (Array.isArray(input)) {
+    items = input;
+  } else {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    const normalized = normalizeLocalHostAlias(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function isLoopbackHostname(hostname, { localHosts = [] } = {}) {
+  const h = normalizeHostToken(hostname);
+  if (!h) return false;
+  if (isBuiltinLoopbackHostname(h)) return true;
+  return parseLocalHosts(localHosts).includes(h);
+}
+
+function configuredTunnelOrigins() {
+  const origins = [];
+  for (const value of String(process.env.TOKENTRACKER_ALLOWED_ORIGINS || "").split(",")) {
     try {
-      const url = new URL(String(raw));
-      if (allowedOrigins.has(url.origin)) continue;
-      if (url.protocol !== "http:" || !isLoopbackHostname(url.hostname)) return false;
+      const url = new URL(value.trim());
+      if (/^https?:$/.test(url.protocol) && url.origin === value.trim() && normalizeLocalHostAlias(url.hostname)) {
+        origins.push(url);
+      }
+    } catch {
+      // Ignore malformed origins.
+    }
+  }
+  return origins;
+}
+
+function hasAllowedLoopbackOrigin(headers = {}, { localHosts = [] } = {}) {
+  const h = headers && typeof headers === "object" ? headers : {};
+  const candidates = [h.origin, h.Origin, h.referer, h.Referer];
+  const tunnelOrigins = configuredTunnelOrigins();
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== "string" || !raw.trim() || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+    try {
+      const url = new URL(raw);
+      if (url.username || url.password) return false;
+      if (tunnelOrigins.some((allowed) => allowed.origin === url.origin)) continue;
+      if (url.protocol !== "http:") return false;
+      if (!isLoopbackHostname(url.hostname, { localHosts })) return false;
     } catch (_e) {
       return false;
+    }
+  }
+  return true;
+}
+
+function isAllowedHostToken(rawHost, { localHosts = [] } = {}) {
+  if (typeof rawHost !== "string" || !rawHost) return false;
+  if (/[\s@/?#\\]/.test(rawHost) || /[\u0000-\u001f\u007f]/.test(rawHost)) return false;
+  try {
+    const parsed = new URL(`http://${rawHost}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    return isLoopbackHostname(parsed.hostname, { localHosts });
+  } catch (_e) {
+    return false;
+  }
+}
+
+function isAllowedHostHeader(headers = {}, { localHosts = [] } = {}) {
+  const h = headers && typeof headers === "object" ? headers : {};
+  const hostCandidates = [h.host, h.Host];
+  for (const rawHost of hostCandidates) {
+    if (rawHost === undefined || rawHost === null) continue;
+    if (!isAllowedHostToken(rawHost, { localHosts })) return false;
+  }
+  const forwardedCandidates = [h["x-forwarded-host"], h["X-Forwarded-Host"]];
+  for (const rawForwarded of forwardedCandidates) {
+    if (rawForwarded === undefined || rawForwarded === null) continue;
+    if (typeof rawForwarded !== "string" || !rawForwarded || /[\u0000-\u001f\u007f]/.test(rawForwarded)) {
+      return false;
+    }
+    const tokens = rawForwarded.split(",");
+    for (const token of tokens) {
+      if (!isAllowedHostToken(token.trim(), { localHosts })) return false;
     }
   }
   return true;
@@ -1223,6 +1368,11 @@ function runSyncCommand(extraEnv = {}, opts = {}) {
       if (opts.signal?.aborted) { finish(reject, Object.assign(new Error("Account session changed"), { code: "auth_session_changed", status: 409 })); return; }
       const r = { code: code ?? 1, stdout: trimOutput(stdout), stderr: trimOutput(stderr) };
       if (code === 0) {
+        // Lock contention exits zero without inspecting any provider.
+        // A skipped scan is not evidence that an earlier error has cleared.
+        if (/^Sync skipped: (?:lock_busy|lock_debris)\b/m.test(stderr)) r.sync_skipped = true;
+        const warnings = localSyncWarnings(stderr);
+        if (warnings.length) r.sync_warnings = warnings;
         finish(resolve, r);
         return;
       }
@@ -1451,19 +1601,31 @@ function buildProxyHeaders(headers) {
 // Main handler factory
 // ---------------------------------------------------------------------------
 
-function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir: isolatedTrackerDataDir = null, syncContext = null }) {
+function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir: isolatedTrackerDataDir = null, syncContext = null, localHosts = null }) {
   const t3QuotaSource = t3QuotaSourceConfig(process.env);
   const qp = queuePath || resolveQueuePath();
   const localUsage = createLocalUsageTransfer({ queuePath: qp, normalizeRow: normalizeQueueRow,
     identity: () => ({ id: getOrCreateMachineId(qp), name: getSystemDeviceName(), platform: process.platform }) });
-  async function scopedQueueRows(queuePath, url) {
+  async function scopedQueueRows(queuePath, url, inWindow) {
     const scope = getRequestedUsageScope(url);
     const ownRows = await readQueueData(queuePath);
     const selected = url.searchParams.get("device_id") || "";
     // Only offline IDs select a snapshot; other IDs retain the local fallback.
     const device = selected.startsWith("local:") ? selected : "";
     const allRows = url.pathname.startsWith("/functions/tokentracker-usage-") ? await localUsage.view(ownRows, device) : ownRows;
-    return { scope, allRows, rows: filterRowsByUsageScope(allRows, scope), excludedSources: listExcludedSources(allRows, scope) };
+    const scoped = filterRowsByUsageScope(allRows, scope);
+    // ?profile=claude@work (or ?profile=claude for the native ~/.claude)
+    // narrows every usage endpoint to that one source.
+    const rollingRows = filterRowsByProfile(scoped, url.searchParams.get("profile"));
+    let rows = rollingRows;
+    if (inWindow) {
+      rows = [];
+      for (let i = 0; i < rollingRows.length; i++) {
+        if (i && i % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
+        if (inWindow(rollingRows[i])) rows.push(rollingRows[i]);
+      }
+    }
+    return { scope, allRows, rows, rollingRows, excludedSources: listExcludedSources(allRows, scope) };
   }
   const normalizedServerVersion = typeof serverVersion === "string" ? serverVersion.trim() : "";
 
@@ -1474,6 +1636,8 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
   let relayCookies = new Map();
   const localAuthToken = crypto.randomBytes(24).toString("hex");
   const trackerDataDir = isolatedTrackerDataDir || path.dirname(qp);
+  const { createLimitProfiles, ProfileError } = require("./limit-profiles");
+  const limitProfiles = createLimitProfiles({ trackerDir: trackerDataDir });
   const cursorLogin = require("./cursor-login").createCursorLogin({ trackerDir: trackerDataDir });
   const cookiePath = path.join(trackerDataDir, "relay-cookies.json");
   const localSyncDeviceTokenStore = createCloudDeviceTokenStore(path.join(trackerDataDir, "cloud-device-token.json"));
@@ -1484,12 +1648,17 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
   let localCloudGeneration = 0;
   const activeCloudSyncs = new Set();
   const localSyncDeviceMetadata = new Map();
+  const cloudLimits = createCloudLimitsPublisher({
+    getRuntime,
+    enabled: () => getCloudSyncPref() && require("./cloud-sync-prefs").readCloudSyncEnabled(trackerDataDir),
+  });
   function invalidateLocalCloudSession() {
     localCloudGeneration += 1;
     localCloudSession = null;
     for (const controller of activeCloudSyncs) controller.abort();
   }
-  function clearLocalSyncDeviceTokenCache() {
+  function clearLocalSyncDeviceTokenCache(nextOwner) {
+    cloudLimits.clear(nextOwner);
     invalidateLocalCloudSession();
     localSyncDeviceMetadata.clear();
     localSyncDeviceTokenCache.clear();
@@ -1499,6 +1668,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
   }
   function invalidateLocalSyncDeviceToken(token) {
     if (!token) return;
+    cloudLimits.invalidate(token);
     for (const [key, value] of localSyncDeviceTokenCache) {
       if (value === token) localSyncDeviceTokenCache.delete(key);
     }
@@ -1525,7 +1695,38 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
   const accountViewFailures = new Map();
   const accountViewInFlight = new Map();
   let accountUploadState = readAccountUploadState();
+  // First-run init, device login and sync may also publish settings while
+  // this listener is already accepting dashboard changes.
+  const { withJsonFileLock } = require("./fs");
   const runtimeConfigPath = path.join(path.dirname(qp), "config.json");
+  const withConfigLock = (task) => withJsonFileLock(runtimeConfigPath, task);
+  const hasExplicitLocalHosts = localHosts !== null && localHosts !== undefined;
+  const explicitLocalHosts = hasExplicitLocalHosts ? parseLocalHosts(localHosts) : null;
+
+  function getConfiguredLocalAliases() {
+    if (hasExplicitLocalHosts) return explicitLocalHosts;
+    const envLocalHosts = process.env.TOKENTRACKER_LOCAL_HOSTS;
+    if (typeof envLocalHosts === "string" && envLocalHosts.trim().length > 0) {
+      return parseLocalHosts(envLocalHosts);
+    }
+    try {
+      const raw = fs.readFileSync(runtimeConfigPath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parseLocalHosts(parsed.localHosts);
+      }
+    } catch {
+      /* missing or malformed config.json fails closed to [] */
+    }
+    return [];
+  }
+
+  function getEffectiveLocalHostsSafe() {
+    return parseLocalHosts([
+      ...getConfiguredLocalAliases(),
+      ...configuredTunnelOrigins().map((url) => url.hostname),
+    ]);
+  }
   const instancePath = path.join(trackerDataDir, "runtime-instance.json");
   const issuedAccessTokenInstances = new Map();
   let instanceFingerprint = "";
@@ -1535,7 +1736,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     return crypto.createHash("sha256").update(`${runtime.baseUrl}\0${runtime.anonKey || ""}`).digest("hex");
   }
 
-  function getRuntime() {
+  function readRuntimeSnapshot() {
     let config = {};
     let invalid = false;
     try { config = JSON.parse(fs.readFileSync(runtimeConfigPath, "utf8")); }
@@ -1543,6 +1744,17 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     if (!config || typeof config !== "object" || Array.isArray(config)) { config = {}; invalid = true; }
     const runtime = resolveRuntimeConfig({ config: config || {}, env: process.env });
     if (invalid) runtime.configurationError = "invalid_local_config";
+    return { config, runtime };
+  }
+
+  function pendingInstanceRepair() {
+    // Do not expose credentials before the old instance state is cleared.
+    const { runtime } = readRuntimeSnapshot();
+    return { ...runtime, deviceToken: null, anonKey: null, configurationError: "instance_cleanup_failed" };
+  }
+
+  function getRuntime() {
+    let { config, runtime } = readRuntimeSnapshot();
     if (runtime.configurationError || (!fs.existsSync(runtimeConfigPath) && !fs.existsSync(qp))) return runtime;
     const fingerprint = fingerprintFor(runtime);
     if (fingerprint !== instanceFingerprint) {
@@ -1843,6 +2055,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
       userId = typeof payload.sub === "string" ? payload.sub : "";
     } catch { /* legacy opaque access tokens retain their isolated refresh key */ }
     if (options.expectedOwnerId && userId !== options.expectedOwnerId) {
+      if (generationAtStart === localCloudGeneration) cloudLimits.clear();
       throw Object.assign(new Error("Account owner mismatch"), { status: 409, code: "auth_owner_mismatch" });
     }
     if (userId && localSyncDeviceTokenUserId && userId !== localSyncDeviceTokenUserId) {
@@ -1852,17 +2065,26 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     const identity = userId || `refresh:${rotatedRefreshToken || refreshToken}`;
     const cacheKey = localSyncDeviceTokenCacheKey(identity, machineId, baseUrl);
     const binding = { userId, baseUrl, machineId };
+    function issuedResult(token) {
+      if (options.returnSession) return localSyncDeviceMetadata.get(token) || null;
+      // Native sync proves ownership even when it reuses a disk-cache hit.
+      if (token && userId && localSyncDeviceTokenCache.get(cacheKey) === token &&
+          generationAtStart === localCloudGeneration && sessionAtStart === getCloudAccountSessionGeneration()) {
+        cloudLimits.bind(userId, baseUrl, token);
+      }
+      return token;
+    }
     const cachedToken = !options.accessToken && (localSyncDeviceTokenCache.get(cacheKey) ||
       (userId ? localSyncDeviceTokenStore.get(binding) : null));
     if (cachedToken) {
       localSyncDeviceTokenCache.set(cacheKey, cachedToken);
       if (userId) localSyncDeviceTokenStore.set(binding, cachedToken);
-      return options.returnSession ? localSyncDeviceMetadata.get(cachedToken) || null : cachedToken;
+      return issuedResult(cachedToken);
     }
     const inflightToken = localSyncDeviceTokenInflight.get(cacheKey);
     if (inflightToken?.sessionGeneration === sessionAtStart && inflightToken.generation === generationAtStart) {
       const token = await inflightToken.promise;
-      return options.returnSession ? localSyncDeviceMetadata.get(token) || null : token;
+      return issuedResult(token);
     }
 
     const issuePromise = (async () => {
@@ -1928,7 +2150,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     localSyncDeviceTokenInflight.set(cacheKey, { promise: issuePromise, sessionGeneration: sessionAtStart, generation: generationAtStart });
     try {
       const token = await issuePromise;
-      return options.returnSession ? localSyncDeviceMetadata.get(token) || null : token;
+      return issuedResult(token);
     } finally {
       if (localSyncDeviceTokenInflight.get(cacheKey)?.promise === issuePromise) localSyncDeviceTokenInflight.delete(cacheKey);
     }
@@ -2259,7 +2481,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
       ? headerToken.trim()
       : cookieToken || "";
     if (!token || token !== localAuthToken) return false;
-    return hasAllowedLoopbackOrigin(req?.headers || {});
+    return hasAllowedLoopbackOrigin(req?.headers || {}, { localHosts: getConfiguredLocalAliases() });
   }
 
   // status.deepseek.com (no public JSON API) and status.opencode.ai (official
@@ -2290,8 +2512,13 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     return true;
   };
 
-  return async function handleLocalApi(req, res, url) {
+  async function handleLocalApi(req, res, url) {
     const p = url.pathname;
+    const inWindow = url.searchParams?.has("time_window") ? localTimeFilter(url) : null;
+    if (inWindow === false || (inWindow && url.searchParams.get("account") === "1")) {
+      json(res, { code: "invalid_time_window" }, 400);
+      return true;
+    }
     if (p === "/api/deepseek-status") return relayProviderStatus("deepseek", "DeepSeek")(req, res);
     if (p === "/api/opencode-status") return relayProviderStatus("opencode", "OpenCode")(req, res);
     if (p === "/api/local-usage") {
@@ -2301,7 +2528,11 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           const from = url.searchParams.get("from") || "";
           const to = url.searchParams.get("to") || "";
           const context = getTimeZoneContext(url);
-          const inRange = (row) => { const day = rowDayKey(row, context); return day && (!from || day >= from) && (!to || day <= to); };
+          const inRange = (row) => {
+            if (inWindow && !inWindow(row)) return false;
+            const day = rowDayKey(row, context);
+            return day && (!from || day >= from) && (!to || day <= to);
+          };
           json(res, await localUsage.devices(await readQueueData(qp), inRange));
         } else if (req.method === "POST") {
           const body = JSON.parse((await readBodyLimited(req, LOCAL_USAGE_MAX_BYTES + 4096)).toString("utf8"));
@@ -2324,7 +2555,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     // clients. Reject foreign requests before consuming either, including preflights.
     const nativeMarkerRead = p === "/api/auth-bridge/verifier" && String(req.method).toUpperCase() === "GET";
     if (p.startsWith("/api/auth/") || nativeMarkerRead) {
-      if (!hasAllowedLoopbackOrigin(req.headers || {}) || req.headers?.["sec-fetch-site"] === "cross-site") {
+      if (!hasAllowedLoopbackOrigin(req.headers || {}, { localHosts: getConfiguredLocalAliases() }) || req.headers?.["sec-fetch-site"] === "cross-site") {
         json(res, { code: "untrusted_auth_origin", error: "Authentication requests must come from the local dashboard." }, 403);
         return true;
       }
@@ -2337,7 +2568,18 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         return true;
       }
     }
-    const selectedRuntime = getRuntime();
+    let selectedRuntime;
+    try {
+      selectedRuntime = getRuntime();
+    } catch (error) {
+      // Keep repair controls available if a previous save persisted the new
+      // target, but clearing old session state or saving its marker failed.
+      // Other handlers must not proceed with a partially switched backend.
+      if (!["/api/local-auth", "/api/runtime-config.js", "/functions/tokentracker-instance-config"].includes(p)) {
+        throw error;
+      }
+      selectedRuntime = pendingInstanceRepair();
+    }
     const callerInstance = req.headers?.["x-tokentracker-instance"];
     if (callerInstance && normalizeInstanceBaseUrl(callerInstance) !== selectedRuntime.baseUrl) {
       json(res, { code: "instance_changed", error: "The configured backend instance changed. Reload and sign in again." }, 409);
@@ -2351,22 +2593,13 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     }
     if (p === "/api/runtime-config.js") {
       if (String(req.method).toUpperCase() !== "GET") { json(res, { error: "Method Not Allowed" }, 405); return true; }
-      const localHosts = Array.from(new Set(
-        String(process.env.TOKENTRACKER_ALLOWED_ORIGINS || "")
-          .split(",")
-          .map((raw) => {
-            const trimmed = raw.trim();
-            if (!trimmed) return "";
-            try { return new URL(trimmed).hostname; } catch { return trimmed; }
-          })
-          .filter(Boolean),
-      ));
+      const effectiveLocalHosts = getEffectiveLocalHostsSafe();
       const descriptor = { baseUrl: normalizeInstanceBaseUrl(selectedRuntime.baseUrl) || "",
         anonKey: selectedRuntime.configurationError ? null : selectedRuntime.anonKey,
         dashboardUrl: normalizeInstanceBaseUrl(selectedRuntime.dashboardUrl) || "", configurationError: selectedRuntime.configurationError,
-        ...(localHosts.length > 0 ? { localHosts } : {}),
         sessionMigration: process.env.TOKENTRACKER_SESSION_MIGRATION === "1",
-        cloudflareReads: dataBaseUrlFor(selectedRuntime.baseUrl) === CLOUDFLARE_API_URL };
+        cloudflareReads: dataBaseUrlFor(selectedRuntime.baseUrl) === CLOUDFLARE_API_URL,
+        ...(effectiveLocalHosts.length > 0 ? { localHosts: effectiveLocalHosts } : {}) };
       const value = JSON.stringify(descriptor).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
       res.end(`window.__TOKENTRACKER_RUNTIME_CONFIG__=${value};`);
@@ -2410,7 +2643,12 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         "X-Content-Type-Options": "nosniff",
       });
       if (method === "HEAD") res.end();
-      else fs.createReadStream(pet.spritesheetPath).pipe(res);
+      else {
+        // An unhandled "error" event on the source stream would crash the process.
+        const stream = fs.createReadStream(pet.spritesheetPath);
+        stream.on("error", (error) => res.destroy(error));
+        stream.pipe(res);
+      }
       return true;
     }
 
@@ -2490,6 +2728,10 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         invalidateCloudAccountPayloadCache({ sessionChanged: true });
       }
       const authSessionAtStart = getCloudAccountSessionGeneration();
+      const uploadSessionAtStart = localCloudGeneration;
+      function stopLimitsForExpiredSession() {
+        if (uploadSessionAtStart === localCloudGeneration) cloudLimits.clear();
+      }
       const runtime = getRuntime();
       try { assertInsforgeRuntime(runtime); } catch (error) { json(res, { code: error.code, error: error.message }, 503); return true; }
       const insforgeBase = runtime.baseUrl || DEFAULT_BASE_URL;
@@ -2577,6 +2819,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
             // Only a real 401 means the credential was consumed/invalid;
             // 429/503 must not sign the SPA out.
             if (error?.status === 401) {
+              stopLimitsForExpiredSession();
               json(res, { error: "AUTH_UNAUTHORIZED", message: "Invalid or expired refresh token" }, 401);
               return true;
             }
@@ -2584,8 +2827,12 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           }
           if (rejectIfRefreshContextChanged()) return true;
           if (!minted?.accessToken) {
+            stopLimitsForExpiredSession();
             json(res, { error: "AUTH_UNAUTHORIZED", message: "Invalid or expired refresh token" }, 401);
             return true;
+          }
+          if (minted.user?.id && localSyncDeviceTokenUserId && minted.user.id !== localSyncDeviceTokenUserId) {
+            stopLimitsForExpiredSession();
           }
           const payload = { accessToken: minted.accessToken };
           if (minted.refreshToken) payload.refreshToken = minted.refreshToken;
@@ -2705,6 +2952,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           json(res, { error: "Account session changed", code: "auth_session_changed" }, 409);
           return true;
         }
+        if (p === "/api/auth/refresh" && proxyRes.status === 401) stopLimitsForExpiredSession();
         const allowRelayCapture = proxyRes.status < 400;
         // fetch has already decoded gzip/br. The upstream byte count and
         // encoding no longer describe the body returned on loopback.
@@ -2712,7 +2960,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           .filter(([k]) => !["transfer-encoding", "connection", "content-encoding", "content-length"].includes(k.toLowerCase()))
           .map(([k, v]) => {
             if (k.toLowerCase() === "set-cookie") {
-              const rewritten = v.replace(/;\s*[Dd]omain=[^;]*/g, "; Domain=localhost");
+              const rewritten = v.replace(/;\s*[Dd]omain=[^;]*/gi, "");
               if (allowRelayCapture) captureSetCookies(rewritten);
               return [k, rewritten];
             }
@@ -2938,13 +3186,14 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         if (!accessToken || !ownerId) { json(res, { code: "auth_required" }, 401); return true; }
         const baseUrl = resolveAllowedInsforgeBaseUrl(body.insforgeBaseUrl || getRuntime().baseUrl, getRuntime());
         if (!baseUrl) { json(res, { error: "Unsupported insforgeBaseUrl override" }, 400); return true; }
-        clearLocalSyncDeviceTokenCache();
+        clearLocalSyncDeviceTokenCache(ownerId);
         const generation = localCloudGeneration;
         await Promise.all([...activeCloudSyncs].map(controller => controller.done).filter(Boolean));
         const issued = await issueDeviceTokenForLocalSync(qp, { baseUrl, accessToken, expectedOwnerId: ownerId, returnSession: true });
         if (generation !== localCloudGeneration) { json(res, { code: "auth_session_changed" }, 409); return true; }
         if (!issued?.token || !issued.deviceId) { json(res, { code: "auth_rejected" }, 401); return true; }
         localCloudSession = { id: crypto.randomUUID(), ownerId, baseUrl, generation, token: issued.token };
+        cloudLimits.bind(ownerId, baseUrl, issued.token);
         json(res, { session_id: localCloudSession.id, device_id: issued.deviceId, created_at: issued.issuedAt });
       } catch (error) { json(res, { error: error.message, code: error.code || null, recovery_url: error.recoveryUrl || null }, error.status || 502); }
       return true;
@@ -3182,14 +3431,14 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
 
     // --- usage-summary ---
     if (p === "/functions/tokentracker-usage-summary") {
-      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
-      json(res, withUsageScope(await buildUsageSummaryPayload(rows, url), scope, excludedSources));
+      const { rows, rollingRows, scope, excludedSources } = await scopedQueueRows(qp, url, inWindow);
+      json(res, withUsageScope(await buildUsageSummaryPayload(rows, url, rollingRows), scope, excludedSources));
       return true;
     }
 
     // --- usage-daily ---
     if (p === "/functions/tokentracker-usage-daily") {
-      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url, inWindow);
       json(res, withUsageScope(await buildUsageDailyPayload(rows, url), scope, excludedSources));
       return true;
     }
@@ -3238,6 +3487,17 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         // Refresh means "re-walk the session files", not "re-parse everything":
         // recheck skips the TTL but keeps per-file stat reuse.
         const sessions = await buildSessionAnalytics({ recheck: refresh });
+        if (url.searchParams.get("by_model_speed") === "1") {
+          const zone = getTimeZoneContext(url);
+          const { modelTimings } = require("./session-performance");
+          const models = modelTimings(sessions, bucket => {
+            if (inWindow) return inWindow(bucket);
+            const day = rowDayKey(bucket, zone);
+            return day && (!from || day >= from) && (!to || day <= to);
+          });
+          json(res, { models });
+          return true;
+        }
         const wantsCsv = url.searchParams.get("format") === "csv";
         const includeSessions = wantsCsv || ["1", "true"].includes(url.searchParams.get("include_sessions"));
         const result = summarizeSessions(sessions, { from, to, includeSessions, ...getTimeZoneContext(url) });
@@ -3331,7 +3591,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
 
     // --- usage-model-breakdown ---
     if (p === "/functions/tokentracker-usage-model-breakdown") {
-      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url, inWindow);
       json(res, withUsageScope(await buildUsageModelBreakdownPayload(rows, url), scope, excludedSources));
       return true;
     }
@@ -3427,6 +3687,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         let processed = 0;
         for (const row of rows) {
           if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
+          if (inWindow && !inWindow(row)) continue;
           if (hasRange && !dayInRange(rowDayKey(row, timeZoneContext))) continue;
           const key = keyOf(row);
           if (!byKey.has(key)) {
@@ -3547,7 +3808,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
       for (const row of projectRows) {
         if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
         const day = rowDayKey(row, timeZoneContext);
-        if (!dayInRange(day)) continue;
+        if (!dayInRange(day) || (inWindow && !inWindow(row))) continue;
         rangeTotalTokens += Number(row.total_tokens || 0);
         if (row.project_key !== projectKey) continue;
         if (!projectRef && row.project_ref) projectRef = row.project_ref;
@@ -3598,6 +3859,12 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     }
 
     // --- user-status (stub) ---
+    // Live "agent is working" state for the web pet (Windows/Linux hosts).
+    if (p === "/functions/tokentracker-agent-activity") {
+      json(res, require("./agent-activity").readAgentActivitySummary(trackerDataDir));
+      return true;
+    }
+
     if (p === "/functions/tokentracker-user-status") {
       json(res, {
         user_id: "local-user", email: "local@localhost", name: "Local User", is_public: false,
@@ -3652,6 +3919,36 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         json(res, result);
       } catch {
         json(res, { error: "Could not update the Cursor connection" }, 500);
+      }
+      return true;
+    }
+
+    if (p === "/functions/tokentracker-limit-profiles") {
+      if (!isAuthorizedLocalMutation(req) || req.headers["sec-fetch-site"] === "cross-site") {
+        json(res, { code: "unauthorized" }, 401);
+        return true;
+      }
+      try {
+        const profiles = () => ({
+          profiles: limitProfiles.list(),
+          traeCnEnabled: require("./trae-cn-config").isTraeCnUsageEnabled(process.env),
+        });
+        if (req.method === "GET") json(res, profiles());
+        else if (req.method === "POST") {
+          const input = await readJsonBody(req).catch(() => null);
+          if (input?.action === "refresh") {
+            const result = input.id === "trae-cn"
+              ? await require("./trae-cn-limits").fetchTraeCnLimits()
+              : await limitProfiles.refresh(input.id, input.force === true);
+            json(res, result);
+          } else if (["add", "remove", "rename"].includes(input?.action)) {
+            limitProfiles.change(input.action, input);
+            json(res, profiles());
+          } else json(res, { code: "invalid_action" }, 400);
+        } else json(res, { code: "method_not_allowed" }, 405);
+      } catch (error) {
+        if (error instanceof ProfileError) json(res, { code: error.message }, 400);
+        else json(res, { code: "profiles_unavailable" }, 500);
       }
       return true;
     }
@@ -3878,29 +4175,35 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           json(res, { ok: false, error: parsed.error }, 400);
           return true;
         }
-        const current = readConfig();
-        const prevProxy = current.proxy && typeof current.proxy === "object" && !Array.isArray(current.proxy)
-          ? current.proxy
-          : {};
-        current.proxy = {
-          ...prevProxy,
-          mode: parsed.value.mode,
-          protocol: parsed.value.protocol,
-          host: parsed.value.host,
-          port: parsed.value.port,
-        };
+        let proxyConfig;
         try {
-          await writeConfig(current);
+          // Read-modify-write under the shared config lock so a concurrent
+          // instance save cannot interleave and silently revert either change.
+          await withConfigLock(async () => {
+            const current = readConfig();
+            const prevProxy = current.proxy && typeof current.proxy === "object" && !Array.isArray(current.proxy)
+              ? current.proxy
+              : {};
+            current.proxy = {
+              ...prevProxy,
+              mode: parsed.value.mode,
+              protocol: parsed.value.protocol,
+              host: parsed.value.host,
+              port: parsed.value.port,
+            };
+            await writeConfig(current);
+            proxyConfig = current.proxy;
+          });
         } catch (error) {
           json(res, { ok: false, error: error?.message || "failed to save proxy config" }, 500);
           return true;
         }
         invalidateSystemProxyCache();
-        const applyResult = applyUndiciProxyIfNeeded({ proxyConfig: current.proxy });
+        const applyResult = applyUndiciProxyIfNeeded({ proxyConfig });
         json(res, {
           ok: applyResult?.ok !== false,
           unprotected: applyResult?.unprotected === true,
-          ...toResponse(current),
+          ...toResponse({ proxy: proxyConfig }),
         });
         return true;
       }
@@ -3950,6 +4253,138 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
       return true;
     }
 
+    // --- cloud instance target (official cloud vs self-hosted InsForge) ---
+    // Persisted on config.json next to the queue. GET is unauthenticated so the
+    // settings page can probe availability; POST requires local-auth. Saving
+    // only writes the config — the next getRuntime() call notices the changed
+    // fingerprint and performs the instance switch cleanup (relay cookies,
+    // device identity, account-view state) itself.
+    if (p === "/functions/tokentracker-instance-config") {
+      const {
+        DEFAULT_BASE_URL,
+        DEFAULT_ANON_KEY,
+        normalizeInstanceBaseUrl: normalizeInstance,
+        isPublicAnonKey,
+      } = require("./runtime-config");
+      const { writeFileAtomic, chmod600IfPossible } = require("./fs");
+      const configPath = path.join(path.dirname(qp), "config.json");
+      const readConfig = () => {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("invalid_local_config");
+          }
+          return parsed;
+        } catch (error) {
+          if (error?.code === "ENOENT") return {};
+          // A damaged or unreadable file is not an empty configuration.
+          throw new Error("invalid_local_config");
+        }
+      };
+      const writeConfig = async (next) => {
+        // config.json carries the device token; keep the replacement private
+        // from creation instead of relying on the chmod below (a crash between
+        // write and chmod would otherwise leave it world-readable under a
+        // permissive umask).
+        await writeFileAtomic(configPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+        await chmod600IfPossible(configPath);
+      };
+      const describe = (runtime) => {
+        const normalized = normalizeInstance(runtime.baseUrl) || "";
+        const officialBase = normalized === CLOUDFLARE_API_URL || process.env.TOKENTRACKER_SESSION_MIGRATION === "1"
+          ? CLOUDFLARE_API_URL : DEFAULT_BASE_URL;
+        return {
+          baseUrl: normalized,
+          officialUrl: officialBase,
+          custom: Boolean(normalized) && ![DEFAULT_BASE_URL, CLOUDFLARE_API_URL].includes(normalized),
+          dashboardUrl: normalizeInstance(runtime.dashboardUrl) || "",
+          anonKeySet: Boolean(runtime.anonKey),
+          configurationError: runtime.configurationError || null,
+        };
+      };
+      const method = String(req.method || "GET").toUpperCase();
+      if (method === "GET") {
+        json(res, describe(selectedRuntime));
+        return true;
+      }
+      if (method === "POST" || method === "PUT") {
+        if (!isAuthorizedLocalMutation(req)) {
+          json(res, { ok: false, error: "Unauthorized" }, 401);
+          return true;
+        }
+        let body = {};
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          json(res, { ok: false, error: "invalid JSON" }, 400);
+          return true;
+        }
+        const requested = typeof body?.baseUrl === "string" ? normalizeInstance(body.baseUrl) : null;
+        if (!requested) {
+          json(res, { ok: false, error: "invalid_instance_url" }, 400);
+          return true;
+        }
+        const official = [DEFAULT_BASE_URL, CLOUDFLARE_API_URL].includes(requested);
+        if (!official) {
+          const anonKey = typeof body?.anonKey === "string" ? body.anonKey.trim() : "";
+          if (!anonKey) {
+            json(res, { ok: false, error: "instance_anon_key_required" }, 400);
+            return true;
+          }
+          if (!isPublicAnonKey(anonKey) || anonKey === DEFAULT_ANON_KEY) {
+            json(res, { ok: false, error: "invalid_instance_anon_key" }, 400);
+            return true;
+          }
+        }
+        // Read-modify-write under the shared config lock so a concurrent proxy
+        // save cannot interleave and silently revert either change. Write
+        // failures surface as a JSON 500 (same contract as proxy-config),
+        // not an unhandled rejection.
+        let saved = false;
+        let updated;
+        try {
+          await withConfigLock(async () => {
+            let current = readConfig();
+            const previous = resolveRuntimeConfig({ config: current, env: process.env });
+            const nextKey = official ? DEFAULT_ANON_KEY : body.anonKey.trim();
+            // The new server must never see credentials issued by an old
+            // instance, even in the interval before getRuntime() runs.
+            if (normalizeInstance(previous.baseUrl) !== requested || previous.anonKey !== nextKey) {
+              current = clearDeviceIdentity(current);
+            }
+            if (official) {
+              // Persist the official selection explicitly: merely deleting the
+              // override would let a custom TOKENTRACKER_INSFORGE_BASE_URL in the
+              // environment become active again while the UI reports success.
+              current.baseUrl = requested;
+              current.anonKey = DEFAULT_ANON_KEY;
+              delete current.dashboardUrl;
+            } else {
+              current.baseUrl = requested;
+              current.anonKey = nextKey;
+              current.dashboardUrl = requested;
+            }
+            await writeConfig(current);
+            saved = true;
+            updated = describe(getRuntime());
+          });
+        } catch (error) {
+          if (saved) {
+            const pending = describe(pendingInstanceRepair());
+            json(res, { ok: false, error: pending.configurationError, ...pending }, 503);
+            return true;
+          }
+          json(res, { ok: false, error: error?.message === "invalid_local_config"
+            ? "invalid_local_config" : "failed to save instance config" }, 500);
+          return true;
+        }
+        json(res, { ok: true, ...updated });
+        return true;
+      }
+      json(res, { error: "Method Not Allowed" }, 405);
+      return true;
+    }
+
     // --- telemetry preference (anonymous analytics opt-out mirror) ---
     // The dashboard's analytics init on localhost / native-app surfaces asks
     // this before sending anything, so TOKENTRACKER_NO_TELEMETRY /
@@ -3973,7 +4408,7 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     // getOrCreateMachineId above and dashboard/src/lib/cloud-sync.ts.
     if (p === "/functions/tokentracker-machine-id") {
       json(res, {
-        machineId: getOrCreateMachineId(qp),
+        machineId: await withConfigLock(() => getOrCreateMachineId(qp)),
         deviceName: getSystemDeviceName(),
       });
       return true;
@@ -3981,14 +4416,14 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
 
     // --- usage-hourly (stub for day-view) ---
     if (p === "/functions/tokentracker-usage-hourly") {
-      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url, inWindow);
       json(res, withUsageScope(await buildUsageHourlyPayload(rows, url), scope, excludedSources));
       return true;
     }
 
     // --- usage-monthly (stub for trend view) ---
     if (p === "/functions/tokentracker-usage-monthly") {
-      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url, inWindow);
       json(res, withUsageScope(await buildUsageMonthlyPayload(rows, url), scope, excludedSources));
       return true;
     }
@@ -4323,6 +4758,9 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
         // Authorization is evaluated unconditionally so the check never depends
         // on the user-controlled opt-in flag itself.
         const localAuthorized = isAuthorizedLocalMutation(req);
+        const publishLimits = localAuthorized && req.method === "GET" && req.headers["sec-fetch-site"] !== "cross-site" &&
+          !selectedRuntime.configurationError && getCloudSyncPref();
+        const limitsGeneration = cloudLimits.generation;
         const devinParam = url.searchParams.get("devin");
         const devinEnabled = devinParam === "1" || devinParam === "true";
         // Provider visibility gate (#956): hidden=<csv> names provider rows to
@@ -4357,7 +4795,9 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
           hiddenProviders,
         });
         const { publicUsageLimitsSnapshot } = require("./usage-limits");
-        json(res, publicUsageLimitsSnapshot(data));
+        const snapshot = publicUsageLimitsSnapshot(data);
+        json(res, snapshot);
+        if (publishLimits && !res.destroyed) cloudLimits.observe(snapshot, selectedRuntime.baseUrl, limitsGeneration);
       } catch (e) {
         json(res, { error: e?.message || "Unknown error" }, 500);
       }
@@ -4395,11 +4835,22 @@ function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir
     }
 
     return false;
-  };
+  }
+
+  handleLocalApi.isAllowedRequestHost = (headers) =>
+    isAllowedHostHeader(headers, { localHosts: getEffectiveLocalHostsSafe() });
+
+  return handleLocalApi;
 }
 
 module.exports = {
   createLocalApiHandler,
+  localSyncWarnings,
+  normalizeLocalHostAlias,
+  parseLocalHosts,
+  isLoopbackHostname,
+  hasAllowedLoopbackOrigin,
+  isAllowedHostHeader,
   resolveAllowedInsforgeBaseUrl,
   resolveQueuePath,
   // Exported for cross-consumer tests (pricing + native contract lock).

@@ -589,6 +589,7 @@ function buildRow(transcript, owners) {
     active_ms: activeMs,
     performance: performance.performance,
     rate_samples: performance.samples,
+    performance_windows: performance.windows,
     provenance: {
       source: "local-session-log",
       confidence: "observed",

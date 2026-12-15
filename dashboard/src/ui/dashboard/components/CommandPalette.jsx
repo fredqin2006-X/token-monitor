@@ -1,3 +1,4 @@
+import { GlassTextField } from "../../components/GlassControls.jsx";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -8,8 +9,6 @@ import { getInstalledSkills } from "../../../lib/skills-api";
 import { copy } from "../../../lib/copy";
 import { cn } from "../../../lib/cn";
 import { isLocalDashboardHost } from "../../../lib/host-mode";
-
-const IS_LOCAL_HOST = isLocalDashboardHost();
 
 // A token tracker's command palette indexes things a skill manager has no concept
 // of: the usage/cost views (Usage, Limits, Leaderboard) alongside installed
@@ -38,18 +37,21 @@ export function CommandPalette() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Load installed skills once per open (local CLI only — no cloud source).
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setActive(0);
     const id = requestAnimationFrame(() => inputRef.current?.focus());
-    if (IS_LOCAL_HOST && !skills.length) {
+    return () => cancelAnimationFrame(id);
+  }, [open]);
+
+  // A late response must not reset the query the user is already typing.
+  useEffect(() => {
+    if (open && isLocalDashboardHost() && !skills.length) {
       getInstalledSkills()
         .then((data) => setSkills(data?.skills || []))
         .catch(() => setSkills([]));
     }
-    return () => cancelAnimationFrame(id);
   }, [open, skills.length]);
 
   const items = useMemo(() => {
@@ -152,14 +154,16 @@ export function CommandPalette() {
             transition={panelTransition}
             className="relative w-full max-w-xl overflow-hidden rounded-2xl border border-oai-gray-200 bg-oai-white shadow-2xl dark:border-oai-gray-800 dark:bg-oai-gray-950"
           >
-            <div className="flex items-center gap-2.5 border-b border-oai-gray-200 px-4 dark:border-oai-gray-800">
+            <div className="tt-command-search flex items-center gap-2.5 border-b border-oai-gray-200 px-4 dark:border-oai-gray-800">
               <Search className="h-4 w-4 shrink-0 text-oai-gray-400" aria-hidden />
-              <input
+              <GlassTextField
+                start={<Search aria-hidden />}
+                clearable
                 ref={inputRef}
                 type="text"
                 value={query}
-                onChange={(event) => {
-                  setQuery(event.target.value);
+                onValueChange={(value) => {
+                  setQuery(value);
                   setActive(0);
                 }}
                 onKeyDown={onInputKeyDown}

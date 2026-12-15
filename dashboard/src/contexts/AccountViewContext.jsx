@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useInsforgeAuth } from "./InsforgeAuthContext.jsx";
 import { invalidateAccountResponseCache } from "../lib/api";
+import { isMockEnabled } from "../lib/mock-mode";
 import { isNativeEmbed } from "../lib/native-bridge";
 import {
   CLOUD_USAGE_SYNCED_EVENT,
@@ -62,7 +63,7 @@ export function AccountViewProvider({ children }) {
     setLocalHost(isLocalDashboardHost());
     // Mirror the persisted cloud-sync toggle to the local CLI server so the
     // native popover's cross-device view tracks the same preference.
-    syncCloudSyncPrefToLocalServer();
+    if (!isMockEnabled()) syncCloudSyncPrefToLocalServer();
   }, []);
 
   useEffect(() => {
@@ -136,7 +137,8 @@ export function AccountViewProvider({ children }) {
   // when cloud is the *likely* resolved scope; a local-only user (no cloud
   // sync, signed out) must still get instant local data.
   const expectCloud = authEnabled && (!localHost || (cloudSyncOn && cloudUsageReady && scopeOverride !== "local"));
-  const resolving = authLoading && expectCloud;
+  // Local usage remains available while waiting for a network connection.
+  const resolving = authLoading && expectCloud && !auth?.reconnecting;
 
   const updateScopeOverride = React.useCallback((next) => {
     setScopeOverride(next);
